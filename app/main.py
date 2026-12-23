@@ -177,7 +177,7 @@ def _reserve_auth_attempt(db: DbSession, keys: list[str]) -> int | None:
                 row.blocked_until = now + AUTH_BLOCK * (2 ** row.block_level)
         db.execute(delete(AuthThrottle).where(
             AuthThrottle.window_started_at < quiet_cutoff,
-        ))
+        ).execution_options(synchronize_session=False))
         db.commit()
         return None
     except Exception:
