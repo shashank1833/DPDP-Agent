@@ -40,7 +40,7 @@ def scan_directory(root: Path) -> list[dict[str, object]]:
     """Scan eligible text files, reporting line and rule without copying source text."""
     findings: list[dict[str, object]] = []
     for path in root.rglob("*"):
-        if not path.is_file() or path.suffix.lower() not in SOURCE_SUFFIXES:
+        if path.is_symlink() or not path.is_file() or path.suffix.lower() not in SOURCE_SUFFIXES:
             continue
         if any(part in {".git", "node_modules", ".venv", "venv", "dist", "build"} for part in path.parts):
             continue

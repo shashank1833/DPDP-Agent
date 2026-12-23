@@ -1,26 +1,28 @@
-"""Outbox worker for scans. Production should run each scan in a restricted sandbox."""
+"""Outbox worker for scans executed inside isolated Docker sandbox containers."""
 
 from __future__ import annotations
 
 import argparse
 import logging
 import os
-import stat
-import tempfile
 import threading
 import time
 import uuid
-import zipfile
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 from sqlalchemy import and_, or_, select, update
 from sqlalchemy.orm import sessionmaker
 
 from .db import Outbox, Scan, make_engine, make_session_factory
-from .main import MAX_ARCHIVE_FILES, MAX_EXTRACTED_BYTES
-from .scanner import scan_directory
+from .sandbox import (
+    PermanentScanError,
+    SandboxAbortedError,
+    cleanup_stale_containers,
+    load_sandbox_config,
+    run_sandbox_scan,
+)
 
 MAX_ATTEMPTS = 4  # initial attempt plus up to three retries
 LEASE_SECONDS = float(os.getenv("DPDP_WORKER_LEASE_SECONDS", "30"))
@@ -42,10 +44,6 @@ class Claim:
     user_id: int | None
     upload_id: str | None
     exhausted: bool = False
-
-
-class PermanentScanError(Exception):
-    """The source upload is invalid and retrying cannot fix it."""
 
 
 def _claim_conditions(claim: Claim):
@@ -279,7 +277,12 @@ def _remove_if_cancelled(factory: sessionmaker, spool_dir: Path, claim: Claim) -
         _remove_upload(spool_dir, {"upload_id": claim.upload_id})
 
 
-def _scan_claim(factory: sessionmaker, spool_dir: Path, claim: Claim) -> None:
+def _scan_claim(
+    factory: sessionmaker,
+    spool_dir: Path,
+    claim: Claim,
+    abort: threading.Event | None = None,
+) -> None:
     upload_id = claim.upload_id
     if (claim.scan_id is None or claim.user_id is None or
             claim.payload.get("scan_id") != claim.scan_id or claim.payload.get("user_id") != claim.user_id or
@@ -292,39 +295,13 @@ def _scan_claim(factory: sessionmaker, spool_dir: Path, claim: Claim) -> None:
     if not _set_scan_status(factory, claim, "fetching"):
         _remove_if_cancelled(factory, spool_dir, claim)
         return
+    if not _set_scan_status(factory, claim, "scanning"):
+        _remove_if_cancelled(factory, spool_dir, claim)
+        return
 
-    with tempfile.TemporaryDirectory(prefix="dpdp-scan-") as temp_dir:
-        root = Path(temp_dir) / "source"
-        root.mkdir()
-        expanded = 0
-        try:
-            with zipfile.ZipFile(upload_path) as archive:
-                members = archive.infolist()
-                if len(members) > MAX_ARCHIVE_FILES:
-                    raise PermanentScanError(f"ZIP contains more than {MAX_ARCHIVE_FILES} entries.")
-                for item in members:
-                    relative = PurePosixPath(item.filename.replace("\\", "/"))
-                    mode = item.external_attr >> 16
-                    if item.is_dir():
-                        continue
-                    if (relative.is_absolute() or ".." in relative.parts or not relative.parts or
-                            any(part.endswith(":") for part in relative.parts) or stat.S_ISLNK(mode)):
-                        raise PermanentScanError("ZIP contains an unsafe file path or link.")
-                    target = root.joinpath(*relative.parts)
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    with archive.open(item) as source, target.open("wb") as destination:
-                        while chunk := source.read(64 * 1024):
-                            expanded += len(chunk)
-                            if expanded > MAX_EXTRACTED_BYTES:
-                                raise PermanentScanError("Expanded ZIP exceeds the 50 MB scan limit.")
-                            destination.write(chunk)
-        except zipfile.BadZipFile as exc:
-            raise PermanentScanError("The scan upload is not a valid ZIP archive.") from exc
-
-        if not _set_scan_status(factory, claim, "scanning"):
-            _remove_if_cancelled(factory, spool_dir, claim)
-            return
-        findings = scan_directory(root)
+    findings = run_sandbox_scan(spool_dir, upload_id, abort=abort)
+    if abort is not None and abort.is_set():
+        return
 
     if _finish_success(factory, claim, findings):
         _remove_upload(spool_dir, claim.payload)
@@ -352,7 +329,9 @@ def process_one(factory: sessionmaker, spool_dir: Path) -> bool:
     try:
         if claim.event_type != "scan.requested":
             raise PermanentScanError("Unsupported outbox event type.")
-        _scan_claim(factory, spool_dir, claim)
+        _scan_claim(factory, spool_dir, claim, abort=lost)
+    except SandboxAbortedError:
+        return True
     except Exception as exc:
         if lost.is_set():
             return True
@@ -414,12 +393,15 @@ def main() -> None:
     spool_dir = Path(os.getenv("DPDP_SCAN_SPOOL", "./data/scan_jobs")).resolve()
     engine = make_engine(database_url)
     factory = make_session_factory(engine)
+    sandbox_config = load_sandbox_config()
     try:
+        cleanup_stale_containers(sandbox_config)
         last_cleanup = 0.0
         while True:
             worked = process_one(factory, spool_dir)
             if time.monotonic() - last_cleanup >= 60:
                 cleanup_uploads(factory, spool_dir)
+                cleanup_stale_containers(sandbox_config)
                 last_cleanup = time.monotonic()
             if args.once:
                 return

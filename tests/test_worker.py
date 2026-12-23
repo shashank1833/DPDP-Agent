@@ -1,14 +1,17 @@
 import io
 import logging
+import os
+import stat
 import threading
 import time
 import zipfile
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from sqlalchemy.orm import sessionmaker
 from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import sessionmaker
 
+import app.sandbox as sandbox
 import app.worker as worker
 from app.db import Base, Outbox, Scan, User, make_engine, make_session_factory, upgrade_outbox_schema
 
@@ -65,13 +68,13 @@ def test_two_concurrent_workers_only_one_claims_and_scans(worker_env, monkeypatc
     release = threading.Event()
     calls = []
 
-    def blocking_scan(root):
+    def blocking_scan(spool_dir, upload_id, *, abort=None, config=None):
         calls.append(1)
         entered.set()
         assert release.wait(3)
         return [{"id": "synthetic", "rule": "test"}]
 
-    monkeypatch.setattr(worker, "scan_directory", blocking_scan)
+    monkeypatch.setattr(worker, "run_sandbox_scan", blocking_scan)
     first = threading.Thread(target=worker.process_one, args=(factory, spool))
     first.start()
     assert entered.wait(3)
@@ -93,12 +96,12 @@ def test_lease_is_renewed_during_a_long_scan(worker_env, monkeypatch):
     entered = threading.Event()
     release = threading.Event()
 
-    def blocking_scan(root):
+    def blocking_scan(spool_dir, upload_id, *, abort=None, config=None):
         entered.set()
         assert release.wait(2)
         return []
 
-    monkeypatch.setattr(worker, "scan_directory", blocking_scan)
+    monkeypatch.setattr(worker, "run_sandbox_scan", blocking_scan)
     process = threading.Thread(target=worker.process_one, args=(factory, spool))
     process.start()
     assert entered.wait(2)
@@ -134,19 +137,20 @@ def test_stale_claim_token_cannot_commit_results(worker_env, monkeypatch):
     assert upload_path.exists()  # Caller removes only after its successful state commit.
 
 
-def test_worker_that_loses_lease_does_not_publish_scan_results(worker_env, monkeypatch):
+def test_worker_that_loses_lease_aborts_sandbox_and_does_not_publish(worker_env, monkeypatch):
     factory, spool, user_id = worker_env
     scan_id, event_id, _ = queue_scan(factory, spool, user_id)
     monkeypatch.setattr(worker, "HEARTBEAT_SECONDS", 0.02)
     entered = threading.Event()
-    release = threading.Event()
+    saw_abort = threading.Event()
 
-    def blocked_scan(root):
+    def blocked_scan(spool_dir, upload_id, *, abort=None, config=None):
         entered.set()
-        assert release.wait(3)
-        return [{"id": "must-not-publish"}]
+        assert abort is not None and abort.wait(3)
+        saw_abort.set()
+        raise sandbox.SandboxAbortedError("lease lost")
 
-    monkeypatch.setattr(worker, "scan_directory", blocked_scan)
+    monkeypatch.setattr(worker, "run_sandbox_scan", blocked_scan)
     process = threading.Thread(target=worker.process_one, args=(factory, spool))
     process.start()
     assert entered.wait(3)
@@ -154,10 +158,9 @@ def test_worker_that_loses_lease_does_not_publish_scan_results(worker_env, monke
         event = db.get(Outbox, event_id)
         event.claim_token = "replacement-owner"
         db.commit()
-    time.sleep(0.06)
-    release.set()
     process.join(3)
     assert not process.is_alive()
+    assert saw_abort.is_set()
 
     assert scan_for(factory, scan_id).findings == []
     assert scan_for(factory, scan_id).status == "scanning"
@@ -206,7 +209,7 @@ def test_expired_event_at_attempt_limit_is_dead_without_running(worker_env, monk
         event.attempts = worker.MAX_ATTEMPTS
         db.commit()
     monkeypatch.setattr(worker, "_utcnow", lambda: base_time)
-    monkeypatch.setattr(worker, "scan_directory", lambda root: calls.append(1) or [])
+    monkeypatch.setattr(worker, "run_sandbox_scan", lambda *a, **kw: calls.append(1) or [])
 
     assert worker.process_one(factory, spool) is True
     assert calls == []
@@ -230,21 +233,54 @@ def test_worker_killed_mid_scan_is_reclaimed_after_lease_expires(worker_env, mon
     clock = [base_time]
     monkeypatch.setattr(worker, "_utcnow", lambda: clock[0])
 
-    def killed_scan(root):
+    def killed_scan(spool_dir, upload_id, *, abort=None, config=None):
         raise SystemExit("simulated worker death")
 
-    monkeypatch.setattr(worker, "scan_directory", killed_scan)
+    monkeypatch.setattr(worker, "run_sandbox_scan", killed_scan)
     with pytest.raises(SystemExit, match="simulated worker death"):
         worker.process_one(factory, spool)
     assert event_for(factory, event_id).status == "processing"
     assert upload_path.exists()
 
     clock[0] = base_time + timedelta(seconds=worker.LEASE_SECONDS + 1)
-    monkeypatch.setattr(worker, "scan_directory", lambda root: [{"id": "recovered"}])
+    monkeypatch.setattr(worker, "run_sandbox_scan", lambda *a, **kw: [{"id": "recovered"}])
     assert worker.process_one(factory, spool) is True
     assert event_for(factory, event_id).status == "done"
     assert scan_for(factory, scan_id).status == "complete"
     assert not upload_path.exists()
+
+
+def test_docker_unavailable_is_retryable_and_never_scans_on_host(worker_env, monkeypatch):
+    factory, spool, user_id = worker_env
+    scan_id, event_id, upload_path = queue_scan(factory, spool, user_id)
+    host_called = []
+
+    import app.scanner as scanner
+
+    monkeypatch.setattr(scanner, "scan_directory", lambda root: host_called.append(1) or [])
+    monkeypatch.setenv("DPDP_DOCKER_BIN", "nonexistent-docker-binary-for-dpdp-test")
+
+    assert worker.process_one(factory, spool) is True
+    assert host_called == []
+    assert event_for(factory, event_id).status == "pending"
+    assert event_for(factory, event_id).attempts == 1
+    assert scan_for(factory, scan_id).status == "queued"
+    assert upload_path.exists()
+
+
+def test_permanent_sandbox_error_fails_immediately_without_retry(worker_env, monkeypatch):
+    factory, spool, user_id = worker_env
+    scan_id, event_id, upload_path = queue_scan(factory, spool, user_id)
+
+    def bad_archive(spool_dir, upload_id, *, abort=None, config=None):
+        raise sandbox.PermanentScanError("The scan upload is not a valid ZIP archive.")
+
+    monkeypatch.setattr(worker, "run_sandbox_scan", bad_archive)
+    assert worker.process_one(factory, spool) is True
+    assert event_for(factory, event_id).status == "dead"
+    assert event_for(factory, event_id).attempts == 1
+    assert scan_for(factory, scan_id).status == "failed"
+    assert upload_path.exists()
 
 
 def test_temporary_failure_retries_then_succeeds(worker_env, monkeypatch):
@@ -255,13 +291,13 @@ def test_temporary_failure_retries_then_succeeds(worker_env, monkeypatch):
     monkeypatch.setattr(worker, "_utcnow", lambda: clock[0])
     calls = []
 
-    def fail_once(root):
+    def fail_once(spool_dir, upload_id, *, abort=None, config=None):
         calls.append(1)
         if len(calls) == 1:
-            raise OSError("temporary scanner I/O error")
+            raise sandbox.SandboxUnavailableError("temporary Docker outage")
         return [{"id": "retried"}]
 
-    monkeypatch.setattr(worker, "scan_directory", fail_once)
+    monkeypatch.setattr(worker, "run_sandbox_scan", fail_once)
     assert worker.process_one(factory, spool) is True
     assert event_for(factory, event_id).status == "pending"
     assert scan_for(factory, scan_id).status == "queued"
@@ -292,7 +328,11 @@ def test_temporary_failure_becomes_dead_after_three_retries(worker_env, monkeypa
     scan_id, event_id, _ = queue_scan(factory, spool, user_id)
     clock = [datetime.now(timezone.utc)]
     monkeypatch.setattr(worker, "_utcnow", lambda: clock[0])
-    monkeypatch.setattr(worker, "scan_directory", lambda root: (_ for _ in ()).throw(OSError("transient")))
+    monkeypatch.setattr(
+        worker,
+        "run_sandbox_scan",
+        lambda *a, **kw: (_ for _ in ()).throw(sandbox.SandboxUnavailableError("transient")),
+    )
 
     for backoff in (0, 2, 6, 16):
         clock[0] += timedelta(seconds=backoff)
@@ -314,7 +354,6 @@ def test_cleanup_removes_dead_upload_only_after_retention(worker_env):
         db.commit()
 
     old_mtime = (datetime.now(timezone.utc) - timedelta(days=2)).timestamp()
-    import os
     os.utime(upload_path, (old_mtime, old_mtime))
     worker.cleanup_uploads(factory, spool)
     assert upload_path.exists()
@@ -351,8 +390,74 @@ def test_old_zip_without_outbox_row_is_cleaned_up(worker_env):
     orphan = spool / f"{'b' * 32}.zip"
     orphan.write_bytes(b"orphan")
     old_mtime = (datetime.now(timezone.utc) - worker.ORPHAN_UPLOAD_RETENTION - timedelta(minutes=1)).timestamp()
-    import os
     os.utime(orphan, (old_mtime, old_mtime))
 
     worker.cleanup_uploads(factory, spool)
     assert not orphan.exists()
+
+
+def test_docker_command_hardens_isolation_and_mounts_only_zip(tmp_path):
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    zip_path = spool / f"{'c' * 32}.zip"
+    zip_path.write_bytes(b"pk")
+    cfg = sandbox.SandboxConfig(worker_id="worker-1", cpus="1", memory="256m", pids_limit=64, tmpfs_size="128m")
+    cmd = sandbox._build_docker_run_command(cfg, "dpdp-scan-abc", zip_path)
+    joined = " ".join(cmd)
+
+    for required in (
+        "--network=none",
+        "--user=65534:65534",
+        "--read-only",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        "--ipc=none",
+        "--cpus 1",
+        "--memory 256m",
+        "--memory-swap 256m",
+        "--pids-limit 64",
+        "--tmpfs /tmp:rw,noexec,nosuid,nodev,size=128m",
+        f"type=bind,source={zip_path},target=/input/source.zip,readonly",
+    ):
+        assert required in joined
+    assert "docker.sock" not in joined
+    assert f"source={spool},target=" not in joined
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"not json",
+        b"[]",
+        b'{"findings":"bad"}',
+        b'{"findings":[],"extra":1}',
+        b'{"findings":[{"id":"1","rule":"r","title":"t","severity":"critical","file":"a.py","line":1,"explanation":"e","status":"needs_review"}]}',
+        b'{"findings":[{"id":"1","rule":"r","title":"t","severity":"high","file":"../etc/passwd","line":1,"explanation":"e","status":"needs_review"}]}',
+        b'{"findings":[{"id":"1","rule":"r","title":"t","severity":"high","file":"a.py","line":true,"explanation":"e","status":"needs_review"}]}',
+        b'{"findings":[{"id":"1","rule":"r","title":"t","severity":"high","file":"a.py","line":NaN,"explanation":"e","status":"needs_review"}]}',
+    ],
+)
+def test_validate_sandbox_output_rejects_untrusted_payloads(payload):
+    with pytest.raises(sandbox.SandboxExecutionError):
+        sandbox.validate_sandbox_output(payload, 1024 * 1024)
+
+
+def test_validate_sandbox_output_rejects_oversized_output():
+    with pytest.raises(sandbox.SandboxExecutionError, match="size"):
+        sandbox.validate_sandbox_output(b'{"findings":[]}', 5)
+
+
+def test_validate_upload_path_rejects_bad_id_and_symlink(tmp_path):
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    with pytest.raises(sandbox.PermanentScanError):
+        sandbox._validate_upload_path(spool, "../escape")
+    target = tmp_path / "outside.zip"
+    target.write_bytes(b"pk")
+    link = spool / f"{'d' * 32}.zip"
+    try:
+        link.symlink_to(target)
+    except OSError:
+        pytest.skip("symlinks unavailable on this filesystem")
+    with pytest.raises(sandbox.PermanentScanError):
+        sandbox._validate_upload_path(spool, "d" * 32)

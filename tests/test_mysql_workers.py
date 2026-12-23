@@ -140,3 +140,93 @@ def test_two_real_workers_contend_for_50_events_and_renew_microsecond_leases(tmp
     assert sum(worker_counts) == EVENT_COUNT
     assert all(not (spool / f"{upload_id}.zip").exists() for upload_id in upload_ids)
     engine.dispose()
+
+
+def _run_single_long_scan(tmp_path, *, disable_first_heartbeat: bool):
+    engine = make_engine(MYSQL_URL)
+    Base.metadata.create_all(engine)
+    factory = make_session_factory(engine)
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    upload_id = uuid.uuid4().hex
+    (spool / f"{upload_id}.zip").write_bytes(_zip_bytes())
+    with factory() as db:
+        user = User(email=f"mysql-long-{uuid.uuid4().hex}@example.test", password_hash="test")
+        db.add(user)
+        db.flush()
+        scan = Scan(user_id=user.id, filename=f"{upload_id}.zip", status="queued", findings=[])
+        db.add(scan)
+        db.flush()
+        event = Outbox(
+            event_type="scan.requested",
+            scan_id=scan.id,
+            user_id=user.id,
+            upload_id=upload_id,
+            payload={"scan_id": scan.id, "user_id": user.id, "upload_id": upload_id},
+        )
+        db.add(event)
+        db.commit()
+        scan_id = scan.id
+        event_id = event.id
+
+    root = Path(__file__).resolve().parents[1]
+    command = [sys.executable, str(root / "tests" / "mysql_worker_runner.py")]
+    base_env = os.environ.copy()
+    base_env["PYTHONPATH"] = str(root) + os.pathsep + base_env.get("PYTHONPATH", "")
+    base_env.update({
+        "DPDP_DATABASE_URL": MYSQL_URL,
+        "DPDP_SCAN_SPOOL": str(spool),
+        "DPDP_TEST_SCAN_DELAY": "1.6",
+        "DPDP_WORKER_LEASE_SECONDS": "0.5",
+        "DPDP_WORKER_HEARTBEAT_SECONDS": "0.05",
+        "DPDP_WORKER_WAIT_EVENT_ID": str(event_id),
+        "DPDP_WORKER_WAIT_TIMEOUT": "20",
+        "DPDP_WORKER_EXPECT_WORK": "0",
+    })
+    start_base = time.time() + 1.0
+    configs = [
+        {
+            "DPDP_WORKER_START_AT": str(start_base),
+            "DPDP_TEST_DISABLE_HEARTBEAT": "1" if disable_first_heartbeat else "0",
+            "DPDP_WORKER_RESULT_FILE": str(tmp_path / "worker-a.count"),
+        },
+        {
+            "DPDP_WORKER_START_AT": str(start_base + 0.15),
+            "DPDP_TEST_DISABLE_HEARTBEAT": "0",
+            "DPDP_WORKER_RESULT_FILE": str(tmp_path / "worker-b.count"),
+        },
+    ]
+    workers = []
+    try:
+        for overrides in configs:
+            env = base_env.copy()
+            env.update(overrides)
+            workers.append(subprocess.Popen(command, cwd=root, env=env))
+        for process in workers:
+            assert process.wait(timeout=30) == 0
+    finally:
+        for process in workers:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=10)
+
+    with factory() as db:
+        scan = db.get(Scan, scan_id)
+        event = db.get(Outbox, event_id)
+        result = (scan.status, event.status, event.attempts)
+    engine.dispose()
+    return result
+
+
+def test_single_long_scan_keeps_lease_with_heartbeat(tmp_path):
+    scan_status, event_status, attempts = _run_single_long_scan(tmp_path, disable_first_heartbeat=False)
+    assert scan_status == "complete"
+    assert event_status == "done"
+    assert attempts == 1
+
+
+def test_single_long_scan_reclaimed_when_heartbeat_disabled(tmp_path):
+    scan_status, event_status, attempts = _run_single_long_scan(tmp_path, disable_first_heartbeat=True)
+    assert scan_status == "complete"
+    assert event_status == "done"
+    assert attempts == 2

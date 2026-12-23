@@ -41,10 +41,34 @@ def auth(token):
     return {"Authorization": f"Bearer {token}"}
 
 
-def finish_scan(client, scan_id, token):
-    from app.worker import process_one
+def _stub_sandbox_scan(spool_dir, upload_id, *, abort=None, config=None):
+    import tempfile
+    from pathlib import Path
 
-    process_one(client.app.state.session_factory, client.app.state.scan_spool_dir)
+    from app.sandbox import PermanentScanError
+    from app.sandbox_runner import ArchiveValidationError, extract_zip_safely
+    from app.scanner import scan_directory
+
+    zip_path = Path(spool_dir) / f"{upload_id}.zip"
+    if not zip_path.is_file():
+        raise PermanentScanError("The scan upload is missing.")
+    with tempfile.TemporaryDirectory() as temp_dir:
+        root = Path(temp_dir) / "source"
+        root.mkdir()
+        try:
+            extract_zip_safely(zip_path, root)
+        except ArchiveValidationError as exc:
+            raise PermanentScanError(str(exc)) from exc
+        return scan_directory(root)
+
+
+def finish_scan(client, scan_id, token):
+    from unittest.mock import patch
+
+    import app.worker as worker
+
+    with patch.object(worker, "run_sandbox_scan", _stub_sandbox_scan):
+        worker.process_one(client.app.state.session_factory, client.app.state.scan_spool_dir)
     response = client.get(f"/api/scans/{scan_id}", headers=auth(token))
     return response
 
@@ -330,7 +354,8 @@ def test_existing_sqlite_scan_table_is_upgraded_to_never_reuse_ids(tmp_path):
         assert "AUTOINCREMENT" in ddl.upper()
 
 
-def test_upgrade_backfills_legacy_queued_scan_payload_user_and_completes(tmp_path):
+def test_upgrade_backfills_legacy_queued_scan_payload_user_and_completes(tmp_path, monkeypatch):
+    import app.worker as worker
     from app.db import Outbox, Scan
     from app.worker import process_one
 
@@ -370,6 +395,7 @@ def test_upgrade_backfills_legacy_queued_scan_payload_user_and_completes(tmp_pat
         )
     engine.dispose()
 
+    monkeypatch.setattr(worker, "run_sandbox_scan", _stub_sandbox_scan)
     app = create_app(f"sqlite:///{database_path}", scan_spool_dir=spool)
     with TestClient(app):
         assert process_one(app.state.session_factory, spool) is True
@@ -396,12 +422,12 @@ def test_delete_scan_while_worker_is_scanning_discards_results(client, monkeypat
     entered = threading.Event()
     release = threading.Event()
 
-    def slow_scan(root):
+    def slow_scan(spool_dir, upload_id, *, abort=None, config=None):
         entered.set()
         assert release.wait(3)
         return [{"id": "should-not-publish"}]
 
-    monkeypatch.setattr(worker, "scan_directory", slow_scan)
+    monkeypatch.setattr(worker, "run_sandbox_scan", slow_scan)
     process = threading.Thread(target=worker.process_one,
                                args=(client.app.state.session_factory, client.app.state.scan_spool_dir))
     process.start()
