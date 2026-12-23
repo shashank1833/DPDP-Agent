@@ -1,4 +1,4 @@
-"""MySQL 8 integration coverage for competing OS worker processes and DATETIME precision."""
+"""MySQL 8 integration coverage for contended OS workers and DATETIME precision."""
 
 import io
 import os
@@ -10,10 +10,13 @@ import zipfile
 from pathlib import Path
 
 import pytest
+from sqlalchemy import select
+
 from app.db import Base, Outbox, Scan, User, make_engine, make_session_factory
 
 MYSQL_URL = os.getenv("DPDP_TEST_MYSQL_URL")
 pytestmark = pytest.mark.skipif(not MYSQL_URL, reason="DPDP_TEST_MYSQL_URL is only set by the MySQL CI job")
+EVENT_COUNT = 50
 
 
 def _zip_bytes() -> bytes:
@@ -23,7 +26,7 @@ def _zip_bytes() -> bytes:
     return stream.getvalue()
 
 
-def test_two_real_workers_claim_distinct_jobs_and_renew_microsecond_leases(tmp_path):
+def test_two_real_workers_contend_for_50_events_and_renew_microsecond_leases(tmp_path):
     engine = make_engine(MYSQL_URL)
     Base.metadata.create_all(engine)
     factory = make_session_factory(engine)
@@ -34,55 +37,87 @@ def test_two_real_workers_claim_distinct_jobs_and_renew_microsecond_leases(tmp_p
         user = User(email=f"mysql-{prefix}@example.test", password_hash="test")
         db.add(user)
         db.flush()
-        upload_id = uuid.uuid4().hex
-        (spool / f"{upload_id}.zip").write_bytes(_zip_bytes())
-        scan = Scan(user_id=user.id, filename=f"{upload_id}.zip", status="queued", findings=[])
-        db.add(scan)
-        db.flush()
-        event = Outbox(
-            event_type="scan.requested",
-            scan_id=scan.id,
-            user_id=user.id,
-            upload_id=upload_id,
-            payload={"scan_id": scan.id, "user_id": user.id, "upload_id": upload_id},
-        )
-        db.add(event)
-        db.flush()
-        scan_id = scan.id
-        event_id = event.id
+        scan_ids = []
+        event_ids = []
+        upload_ids = []
+        for _ in range(EVENT_COUNT):
+            upload_id = uuid.uuid4().hex
+            upload_ids.append(upload_id)
+            (spool / f"{upload_id}.zip").write_bytes(_zip_bytes())
+            scan = Scan(user_id=user.id, filename=f"{upload_id}.zip", status="queued", findings=[])
+            db.add(scan)
+            db.flush()
+            event = Outbox(
+                event_type="scan.requested",
+                scan_id=scan.id,
+                user_id=user.id,
+                upload_id=upload_id,
+                payload={"scan_id": scan.id, "user_id": user.id, "upload_id": upload_id},
+            )
+            db.add(event)
+            db.flush()
+            scan_ids.append(scan.id)
+            event_ids.append(event.id)
         db.commit()
+
+    # Hold the oldest row. Both real workers must SKIP LOCKED and claim other rows.
+    lock_connection = engine.connect()
+    lock_transaction = lock_connection.begin()
+    lock_connection.execute(
+        select(Outbox.id).where(Outbox.id == event_ids[0]).with_for_update()
+    ).scalar_one()
 
     child_env = os.environ.copy()
     child_env.update({
         "DPDP_DATABASE_URL": MYSQL_URL,
         "DPDP_SCAN_SPOOL": str(spool),
-        "DPDP_TEST_SCAN_DELAY": "2.0",
-        "DPDP_WORKER_LEASE_SECONDS": "0.5",
-        "DPDP_WORKER_HEARTBEAT_SECONDS": "0.1",
+        "DPDP_TEST_SCAN_DELAY": "0.6",
+        "DPDP_WORKER_LEASE_SECONDS": "0.3",
+        "DPDP_WORKER_HEARTBEAT_SECONDS": "0.05",
+        "DPDP_WORKER_START_AT": str(time.time() + 2),
     })
     root = Path(__file__).resolve().parents[1]
     child_env["PYTHONPATH"] = str(root) + os.pathsep + child_env.get("PYTHONPATH", "")
     command = [sys.executable, str(root / "tests" / "mysql_worker_runner.py")]
-    first_worker = subprocess.Popen(command, cwd=root, env=child_env)
-    initial_lease = None
-    deadline = time.monotonic() + 15
-    while time.monotonic() < deadline:
+    result_paths = [tmp_path / "worker-a.count", tmp_path / "worker-b.count"]
+    workers = []
+    try:
+        for result_path in result_paths:
+            env = child_env.copy()
+            env["DPDP_WORKER_RESULT_FILE"] = str(result_path)
+            workers.append(subprocess.Popen(command, cwd=root, env=env))
+
+        first_pair = None
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            with factory() as db:
+                processing = db.scalars(
+                    select(Outbox).where(Outbox.status == "processing").order_by(Outbox.id)
+                ).all()
+                if len(processing) >= 2:
+                    first_pair = [(event.id, event.lease_expires_at) for event in processing[:2]]
+                    break
+            time.sleep(0.02)
+        assert first_pair is not None, "both workers should hold distinct events at the same time"
+
+        # The short lease has elapsed, but a live worker's heartbeat must renew it.
+        time.sleep(0.4)
         with factory() as db:
-            current_event = db.get(Outbox, event_id)
-            current_scan = db.get(Scan, scan_id)
-            if current_scan.status == "scanning":
-                initial_lease = current_event.lease_expires_at
-                break
-        time.sleep(0.05)
-    assert initial_lease is not None
-    time.sleep(0.75)  # beyond the original 0.5s lease; the first worker must renew it
-    with factory() as db:
-        assert db.get(Outbox, event_id).lease_expires_at > initial_lease
-    second_worker = subprocess.Popen(command, cwd=root, env=child_env)
-    second_exit = second_worker.wait(timeout=10)
-    first_exit = first_worker.wait(timeout=30)
-    assert first_exit == 0
-    assert second_exit == 3  # no duplicate claim while the first worker's renewed lease is active
+            renewed = [db.get(Outbox, event_id) for event_id, _ in first_pair]
+            assert all(event.status == "processing" for event in renewed)
+            assert all(event.lease_expires_at > old_lease for event, (_, old_lease) in zip(renewed, first_pair))
+
+        lock_transaction.commit()
+        for process in workers:
+            assert process.wait(timeout=60) == 0
+    finally:
+        if lock_transaction.is_active:
+            lock_transaction.rollback()
+        lock_connection.close()
+        for process in workers:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=10)
 
     with engine.connect() as connection:
         precision = connection.exec_driver_sql(
@@ -91,10 +126,13 @@ def test_two_real_workers_claim_distinct_jobs_and_renew_microsecond_leases(tmp_p
         ).scalar_one()
     assert precision == 6
     with factory() as db:
-        scan = db.get(Scan, scan_id)
-        event = db.get(Outbox, event_id)
-        assert scan.status == "complete"
-        assert event.status == "done" and event.attempts == 1
-        assert event.processed_at is not None
-    assert not (spool / f"{upload_id}.zip").exists()
+        scans = [db.get(Scan, scan_id) for scan_id in scan_ids]
+        events = [db.get(Outbox, event_id) for event_id in event_ids]
+        assert all(scan.status == "complete" for scan in scans)
+        assert all(event.status == "done" and event.attempts == 1 for event in events)
+        assert all(event.processed_at is not None for event in events)
+    worker_counts = [int(path.read_text(encoding="ascii")) for path in result_paths]
+    assert all(count > 0 for count in worker_counts)
+    assert sum(worker_counts) == EVENT_COUNT
+    assert all(not (spool / f"{upload_id}.zip").exists() for upload_id in upload_ids)
     engine.dispose()

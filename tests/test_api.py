@@ -1,5 +1,6 @@
 import io
 import stat
+import uuid
 import zipfile
 
 import pytest
@@ -191,6 +192,59 @@ def test_existing_sqlite_scan_table_is_upgraded_to_never_reuse_ids(tmp_path):
                 "SELECT sql FROM sqlite_master WHERE type='table' AND name='scans'"
             ).scalar_one()
         assert "AUTOINCREMENT" in ddl.upper()
+
+
+def test_upgrade_backfills_legacy_queued_scan_payload_user_and_completes(tmp_path):
+    from app.db import Outbox, Scan
+    from app.worker import process_one
+
+    database_path = tmp_path / "legacy-queued.db"
+    spool = tmp_path / "legacy-spool"
+    spool.mkdir()
+    upload_id = uuid.uuid4().hex
+    archive = make_zip({"src/profile.py": "email = value\n"})
+    (spool / f"{upload_id}.zip").write_bytes(archive)
+
+    engine = create_engine(f"sqlite:///{database_path}")
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "CREATE TABLE users (id INTEGER PRIMARY KEY, email VARCHAR(320) NOT NULL, "
+            "password_hash VARCHAR(256) NOT NULL, created_at DATETIME NOT NULL)"
+        )
+        connection.exec_driver_sql(
+            "CREATE TABLE scans (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, filename VARCHAR(255) NOT NULL, "
+            "created_at DATETIME NOT NULL, status VARCHAR(32) NOT NULL, error TEXT, findings JSON NOT NULL, "
+            "FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE)"
+        )
+        connection.exec_driver_sql(
+            "CREATE TABLE outbox (id INTEGER PRIMARY KEY, event_type VARCHAR(100) NOT NULL, payload JSON NOT NULL, "
+            "created_at DATETIME NOT NULL, processed_at DATETIME, attempts INTEGER NOT NULL, status VARCHAR(16) NOT NULL, "
+            "available_at DATETIME NOT NULL, claim_token VARCHAR(64), lease_expires_at DATETIME, finished_at DATETIME)"
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO users VALUES (7, 'legacy-queue@example.test', 'test', '2026-01-01 00:00:00')"
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO scans VALUES (41, 7, 'legacy.zip', '2026-01-01 00:00:00', 'queued', NULL, '[]')"
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO outbox (id, event_type, payload, created_at, attempts, status, available_at) "
+            f"VALUES (19, 'scan.requested', '{{\"scan_id\": 41, \"upload_id\": \"{upload_id}\"}}', "
+            "'2026-01-01 00:00:00', 0, 'pending', '2026-01-01 00:00:00')"
+        )
+    engine.dispose()
+
+    app = create_app(f"sqlite:///{database_path}", scan_spool_dir=spool)
+    with TestClient(app):
+        assert process_one(app.state.session_factory, spool) is True
+        with app.state.session_factory() as db:
+            event = db.get(Outbox, 19)
+            scan = db.get(Scan, 41)
+            assert event.payload["user_id"] == 7
+            assert event.user_id == 7 and event.scan_id == 41 and event.upload_id == upload_id
+            assert event.status == "done"
+            assert scan.status == "complete"
+    assert not (spool / f"{upload_id}.zip").exists()
 
 
 def test_delete_scan_while_worker_is_scanning_discards_results(client, monkeypatch):

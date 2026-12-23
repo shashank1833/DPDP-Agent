@@ -110,7 +110,7 @@ def upgrade_outbox_schema(engine) -> None:
     has_scans = inspect(engine).has_table("scans")
     with factory() as db:
         for event in db.scalars(select(Outbox).where(Outbox.scan_id.is_(None))).all():
-            payload = event.payload if isinstance(event.payload, dict) else {}
+            payload = dict(event.payload) if isinstance(event.payload, dict) else {}
             scan_id = payload.get("scan_id")
             upload_id = payload.get("upload_id")
             try:
@@ -119,8 +119,17 @@ def upgrade_outbox_schema(engine) -> None:
                 scan_id = None
             scan = db.get(Scan, scan_id) if scan_id is not None and has_scans else None
             event.scan_id = scan_id
-            event.user_id = scan.user_id if scan is not None else payload.get("user_id")
             event.upload_id = upload_id if isinstance(upload_id, str) and len(upload_id) == 32 else None
+            if scan is not None:
+                # Use the persisted scan owner as the authority for legacy events.
+                event.user_id = scan.user_id
+                payload["scan_id"] = scan.id
+                payload["user_id"] = scan.user_id
+                if event.upload_id is not None:
+                    payload["upload_id"] = event.upload_id
+                event.payload = payload
+            else:
+                event.user_id = payload.get("user_id")
             if event.status in {"pending", "processing"} and (scan is None or event.upload_id is None or event.user_id is None):
                 event.status = "cancelled"
                 event.processed_at = datetime.now(timezone.utc)
