@@ -268,7 +268,10 @@ def create_app(database_url: str | None = None, scan_spool_dir: str | Path | Non
 
         def purge_stale_rows() -> None:
             with factory() as db:
-                _purge_stale_auth_throttles(db, datetime.now(timezone.utc))
+                try:
+                    _purge_stale_auth_throttles(db, datetime.now(timezone.utc))
+                except OperationalError:
+                    db.rollback()
 
         purge_stale_rows()
 

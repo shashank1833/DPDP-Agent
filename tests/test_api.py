@@ -129,6 +129,25 @@ def test_login_ip_limit_applies_across_accounts(client):
     assert limited.status_code == 429
 
 
+def test_successful_login_clears_account_and_returns_ip_reservation(client):
+    from app.db import AuthThrottle
+    from app.main import _throttle_keys
+
+    email = "release-reservation@example.test"
+    register(client, email)
+    for _ in range(2):
+        assert client.post("/api/auth/login", json={
+            "email": email, "password": "wrong-password-123",
+        }).status_code == 401
+    assert client.post("/api/auth/login", json={"email": email, "password": PASSWORD}).status_code == 200
+    account_key, ip_key = _throttle_keys("login", email, "testclient")
+    with client.app.state.session_factory() as db:
+        account = db.get(AuthThrottle, account_key)
+        ip = db.get(AuthThrottle, ip_key)
+        assert account is not None and account.attempts == 0 and account.block_level == 0
+        assert ip is not None and ip.attempts == 2
+
+
 def test_retry_after_reports_remaining_block_time(client):
     from app.main import _throttle_keys
     from app.db import AuthThrottle
