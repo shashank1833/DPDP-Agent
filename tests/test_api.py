@@ -148,6 +148,44 @@ def test_retry_after_reports_remaining_block_time(client):
     assert int(response.headers["retry-after"]) in range(1798, 1801)
 
 
+def test_quiet_period_resets_ip_backoff_and_prunes_stale_rows(client):
+    from app.db import AuthThrottle
+    from app.main import _throttle_keys
+
+    email = "quiet-reset@example.test"
+    register(client, email)
+    now = datetime.now(timezone.utc)
+    ip_key = _throttle_keys("login", email, "testclient")[1]
+    with client.app.state.session_factory() as db:
+        db.add(AuthThrottle(scope_key=ip_key, attempts=5,
+                            window_started_at=now - timedelta(hours=25),
+                            blocked_until=now - timedelta(hours=1), block_level=4))
+        db.add(AuthThrottle(scope_key="stale-auth-throttle-row", attempts=1,
+                            window_started_at=now - timedelta(hours=25), block_level=3))
+        db.commit()
+    response = client.post("/api/auth/login", json={"email": email, "password": "wrong-password-123"})
+    assert response.status_code == 401
+    with client.app.state.session_factory() as db:
+        row = db.get(AuthThrottle, ip_key)
+        assert row is not None and row.block_level == 0 and row.attempts == 1
+        assert db.get(AuthThrottle, "stale-auth-throttle-row") is None
+
+
+def test_forwarded_ip_is_used_only_from_configured_proxy(monkeypatch):
+    from starlette.requests import Request
+    from app.main import _client_ip
+
+    monkeypatch.setenv("DPDP_TRUSTED_PROXY_IPS", "10.0.0.0/8")
+
+    def request(peer, forwarded):
+        headers = [(b"x-forwarded-for", forwarded.encode())]
+        return Request({"type": "http", "method": "POST", "path": "/", "headers": headers,
+                        "client": (peer, 1234), "server": ("test", 80), "scheme": "http"})
+
+    assert _client_ip(request("198.51.100.8", "203.0.113.4")) == "198.51.100.8"
+    assert _client_ip(request("10.0.0.7", "203.0.113.4, 10.0.0.6")) == "203.0.113.4"
+
+
 def test_expired_session_is_rejected(client):
     from datetime import datetime, timedelta, timezone
     from sqlalchemy import select

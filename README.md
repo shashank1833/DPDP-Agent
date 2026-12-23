@@ -68,4 +68,8 @@ Its `mysql-workers` job starts a `mysql:8` service and runs the two-process leas
 
 ## Safety boundary
 
-The product is not ready for public hosting or production customer repositories. The local worker polls the database outbox directly; production must relay events to isolated Redis queues and run scans in a no-network container with resource limits. The API pilot lacks email verification, MFA, login throttling, roles, tenant organisations, migrations and production operations controls. The React app is not connected to the API. GitHub integration, AI mapping, fix PRs, notice generation, data-request handling and the public website checker are not implemented yet.
+The product is not ready for public hosting or production customer repositories. The local worker polls the database outbox directly; production must relay events to isolated Redis queues and run scans in a no-network container with resource limits. The API pilot still lacks email verification, MFA, roles, tenant organisations, migrations and production operations controls. The React app is not connected to the API. GitHub integration, AI mapping, fix PRs, notice generation, data-request handling and the public website checker are not implemented yet.
+
+### Client IP and reverse proxies
+
+Authentication throttling uses the socket peer address by default. If the API is behind a reverse proxy, set `DPDP_TRUSTED_PROXY_IPS` to the proxy's exact address or CIDR (comma-separated). The API reads `X-Forwarded-For` only when the direct socket peer matches one of those configured networks, and walks a forwarded proxy chain from right to left. Configure the trusted proxy to remove any client-supplied `X-Forwarded-For` header and write the verified client address itself (or append the actual address in a standard proxy chain). Never trust forwarded headers from arbitrary clients or expose the API directly while treating forwarded headers as authoritative.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import ipaddress
 import os
 import stat
 import uuid
@@ -16,7 +17,9 @@ from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, Resp
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, select, update
+from sqlalchemy import case, delete, select, update
+from sqlalchemy.dialects.mysql import insert as mysql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session as DbSession
 
@@ -88,41 +91,124 @@ def _throttle_keys(action: str, email: str, client_ip: str) -> list[str]:
     return [hashlib.sha256(value.encode("utf-8")).hexdigest() for value in values]
 
 
-def _check_auth_throttle(db: DbSession, keys: list[str]) -> bool:
-    """Apply a 15 minute window, then exponential blocks after repeated lockouts."""
-    now = datetime.now(timezone.utc)
-    rows = {row.scope_key: row for row in db.scalars(
-        select(AuthThrottle).where(AuthThrottle.scope_key.in_(keys)).with_for_update()
-    ).all()}
-    return not any(row.blocked_until and _as_utc(row.blocked_until) > now for row in rows.values())
+def _client_ip(request: Request) -> str:
+    peer = request.client.host if request.client else "unknown"
+    configured = [value.strip() for value in os.getenv("DPDP_TRUSTED_PROXY_IPS", "").split(",") if value.strip()]
+    try:
+        peer_ip = ipaddress.ip_address(peer)
+    except ValueError:
+        return peer
+    trusted_networks = []
+    for value in configured:
+        try:
+            trusted_networks.append(ipaddress.ip_network(value, strict=False))
+        except ValueError:
+            continue
+    if not any(peer_ip in network for network in trusted_networks):
+        return peer
+
+    # Only trust this header from an explicitly configured immediate proxy.
+    # Walk right-to-left, skipping trusted proxies in a forwarded chain.
+    forwarded = request.headers.get("x-forwarded-for", "")
+    for value in reversed([part.strip() for part in forwarded.split(",") if part.strip()]):
+        try:
+            address = ipaddress.ip_address(value)
+        except ValueError:
+            return peer
+        if not any(address in network for network in trusted_networks):
+            return str(address)
+    return peer
 
 
-def _record_auth_attempt(db: DbSession, keys: list[str]) -> None:
+def _reserve_auth_attempt(db: DbSession, keys: list[str]) -> int | None:
+    """Atomically reserve both account and IP capacity before expensive work.
+
+    Returns remaining Retry-After seconds when denied, otherwise None.
+    """
     now = datetime.now(timezone.utc)
-    rows = {row.scope_key: row for row in db.scalars(
-        select(AuthThrottle).where(AuthThrottle.scope_key.in_(keys)).with_for_update()
-    ).all()}
-    for key in keys:
-        row = rows.get(key)
-        if row is None:
-            row = AuthThrottle(scope_key=key, attempts=0, window_started_at=now, block_level=0)
-            db.add(row)
-            rows[key] = row
-        if row.blocked_until and _as_utc(row.blocked_until) <= now:
-            row.block_level = min(row.block_level + 1, 6)
-            row.blocked_until = None
-            row.attempts = 0
-        if now - _as_utc(row.window_started_at) >= AUTH_WINDOW:
-            row.attempts = 0
-            row.window_started_at = now
-        row.attempts += 1
-        if row.attempts >= AUTH_ATTEMPT_LIMIT:
-            row.blocked_until = now + AUTH_BLOCK * (2 ** row.block_level)
-    db.commit()
+    keys = sorted(set(keys))
+    dialect = db.get_bind().dialect.name
+    values = [
+        {"scope_key": key, "attempts": 0, "window_started_at": now, "block_level": 0}
+        for key in keys
+    ]
+    if dialect == "sqlite":
+        db.execute(sqlite_insert(AuthThrottle).values(values).on_conflict_do_nothing(
+            index_elements=[AuthThrottle.scope_key]
+        ))
+    elif dialect == "mysql":
+        db.execute(mysql_insert(AuthThrottle).values(values).prefix_with("IGNORE"))
+    else:
+        raise RuntimeError(f"Unsupported database for auth throttling: {dialect}")
+
+    window_cutoff = now - AUTH_WINDOW
+    quiet_cutoff = now - timedelta(hours=24)
+    expired_block = AuthThrottle.blocked_until.is_not(None) & (AuthThrottle.blocked_until <= now)
+    window_expired = AuthThrottle.window_started_at <= window_cutoff
+    reset_counter = window_expired | expired_block
+    next_level = case(
+        (AuthThrottle.window_started_at <= quiet_cutoff, 0),
+        (expired_block, case((AuthThrottle.block_level < 6, AuthThrottle.block_level + 1), else_=6)),
+        else_=AuthThrottle.block_level,
+    )
+    try:
+        for key in keys:
+            result = db.execute(
+                update(AuthThrottle)
+                .where(
+                    AuthThrottle.scope_key == key,
+                    (AuthThrottle.blocked_until.is_(None) | expired_block),
+                    (AuthThrottle.attempts < AUTH_ATTEMPT_LIMIT) | window_expired | expired_block,
+                )
+                .values(
+                    attempts=case((reset_counter, 1), else_=AuthThrottle.attempts + 1),
+                    window_started_at=case((reset_counter, now), else_=AuthThrottle.window_started_at),
+                    block_level=next_level,
+                    blocked_until=None,
+                )
+            )
+            if result.rowcount != 1:
+                db.rollback()
+                return _retry_after(db, keys, now)
+
+        rows = db.scalars(select(AuthThrottle).where(AuthThrottle.scope_key.in_(keys))).all()
+        for row in rows:
+            if row.attempts >= AUTH_ATTEMPT_LIMIT:
+                row.blocked_until = now + AUTH_BLOCK * (2 ** row.block_level)
+        db.execute(delete(AuthThrottle).where(
+            AuthThrottle.window_started_at < quiet_cutoff,
+        ))
+        db.commit()
+        return None
+    except Exception:
+        db.rollback()
+        raise
+
+
+def _retry_after(db: DbSession, keys: list[str], now: datetime) -> int:
+    blocks = db.scalars(select(AuthThrottle.blocked_until).where(
+        AuthThrottle.scope_key.in_(keys), AuthThrottle.blocked_until.is_not(None)
+    )).all()
+    remaining = [max(1, int((_as_utc(until) - now).total_seconds() + 0.999))
+                 for until in blocks if _as_utc(until) > now]
+    return max(remaining, default=1)
 
 
 def _clear_auth_throttle(db: DbSession, keys: list[str]) -> None:
-    db.execute(delete(AuthThrottle).where(AuthThrottle.scope_key.in_(keys)))
+    db.execute(update(AuthThrottle).where(AuthThrottle.scope_key.in_(keys)).values(
+        attempts=0, block_level=0, blocked_until=None, window_started_at=datetime.now(timezone.utc),
+    ))
+    db.commit()
+
+
+def _return_ip_reservation(db: DbSession, ip_key: str) -> None:
+    db.execute(update(AuthThrottle).where(
+        AuthThrottle.scope_key == ip_key, AuthThrottle.attempts > 0,
+    ).values(
+        attempts=AuthThrottle.attempts - 1,
+        blocked_until=case((AuthThrottle.attempts <= AUTH_ATTEMPT_LIMIT, None),
+                           else_=AuthThrottle.blocked_until),
+    ))
     db.commit()
 
 
@@ -180,11 +266,11 @@ def create_app(database_url: str | None = None, scan_spool_dir: str | Path | Non
     @application.post("/api/auth/register")
     def register(credentials: Credentials, request: Request, db: DbSession = Depends(get_db)) -> dict[str, object]:
         email = credentials.email.strip().lower()
-        keys = _throttle_keys("register", email, request.client.host if request.client else "unknown")
-        if not _check_auth_throttle(db, keys):
+        keys = _throttle_keys("register", email, _client_ip(request))
+        retry_after = _reserve_auth_attempt(db, keys)
+        if retry_after is not None:
             raise HTTPException(429, "Unable to process this request right now. Try again later.",
-                                headers={"Retry-After": str(int(AUTH_BLOCK.total_seconds()))})
-        _record_auth_attempt(db, keys)
+                                headers={"Retry-After": str(retry_after)})
         if "@" not in email or email.startswith("@") or email.endswith("@") or " " in email:
             raise HTTPException(422, "Enter a valid email address.")
         if db.scalar(select(User).where(User.email == email)):
@@ -206,19 +292,18 @@ def create_app(database_url: str | None = None, scan_spool_dir: str | Path | Non
     @application.post("/api/auth/login")
     def login(credentials: Credentials, request: Request, db: DbSession = Depends(get_db)) -> dict[str, object]:
         email = credentials.email.strip().lower()
-        keys = _throttle_keys("login", email, request.client.host if request.client else "unknown")
-        if not _check_auth_throttle(db, keys):
+        keys = _throttle_keys("login", email, _client_ip(request))
+        retry_after = _reserve_auth_attempt(db, keys)
+        if retry_after is not None:
             raise HTTPException(429, "Email or password is incorrect.",
-                                headers={"Retry-After": str(int(AUTH_BLOCK.total_seconds()))})
+                                headers={"Retry-After": str(retry_after)})
         user = db.scalar(select(User).where(User.email == email))
         password_ok = verify_password(credentials.password, user.password_hash if user else DUMMY_PASSWORD_HASH)
         if not user or not password_ok:
-            # Apply the failure independently to account and source address.
-            _record_auth_attempt(db, keys)
             raise HTTPException(401, "Email or password is incorrect.")
-        # A successful login should reset this account's failures, but must not
-        # let a valid account erase the source IP's failures against other users.
+        # Return this successful request's IP reservation; reset only its account.
         _clear_auth_throttle(db, keys[:1])
+        _return_ip_reservation(db, keys[1])
         token = new_session_token()
         db.add(Session(token_hash=token_digest(token), user_id=user.id,
                        expires_at=datetime.now(timezone.utc) + timedelta(hours=SESSION_HOURS)))
