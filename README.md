@@ -52,6 +52,7 @@ npm audit --audit-level=high
 ```
 
 GitHub Actions runs the same Python and web checks from `.github/workflows/ci.yml`.
+Its `mysql-workers` job starts a `mysql:8` service and runs the two-process lease-precision test.
 
 ## Project map
 

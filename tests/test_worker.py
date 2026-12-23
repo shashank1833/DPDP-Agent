@@ -1,4 +1,5 @@
 import io
+import logging
 import threading
 import time
 import zipfile
@@ -6,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 from sqlalchemy.orm import sessionmaker
+from sqlalchemy.exc import OperationalError
 
 import app.worker as worker
 from app.db import Base, Outbox, Scan, User, make_engine, make_session_factory, upgrade_outbox_schema
@@ -39,7 +41,8 @@ def queue_scan(factory: sessionmaker, spool, user_id: int, content: str = "email
         scan = Scan(user_id=user_id, filename="source.zip", status="queued", findings=[])
         db.add(scan)
         db.flush()
-        event = Outbox(event_type="scan.requested", payload={"scan_id": scan.id, "upload_id": upload_id})
+        event = Outbox(event_type="scan.requested", scan_id=scan.id, user_id=user_id, upload_id=upload_id,
+                       payload={"scan_id": scan.id, "user_id": user_id, "upload_id": upload_id})
         db.add(event)
         db.commit()
         return scan.id, event.id, archive_path
@@ -131,6 +134,95 @@ def test_stale_claim_token_cannot_commit_results(worker_env, monkeypatch):
     assert upload_path.exists()  # Caller removes only after its successful state commit.
 
 
+def test_worker_that_loses_lease_does_not_publish_scan_results(worker_env, monkeypatch):
+    factory, spool, user_id = worker_env
+    scan_id, event_id, _ = queue_scan(factory, spool, user_id)
+    monkeypatch.setattr(worker, "HEARTBEAT_SECONDS", 0.02)
+    entered = threading.Event()
+    release = threading.Event()
+
+    def blocked_scan(root):
+        entered.set()
+        assert release.wait(3)
+        return [{"id": "must-not-publish"}]
+
+    monkeypatch.setattr(worker, "scan_directory", blocked_scan)
+    process = threading.Thread(target=worker.process_one, args=(factory, spool))
+    process.start()
+    assert entered.wait(3)
+    with factory() as db:
+        event = db.get(Outbox, event_id)
+        event.claim_token = "replacement-owner"
+        db.commit()
+    time.sleep(0.06)
+    release.set()
+    process.join(3)
+    assert not process.is_alive()
+
+    assert scan_for(factory, scan_id).findings == []
+    assert scan_for(factory, scan_id).status == "scanning"
+    assert event_for(factory, event_id).claim_token == "replacement-owner"
+
+
+def test_expired_claim_cannot_publish_even_before_another_worker_reclaims(worker_env, monkeypatch):
+    factory, spool, user_id = worker_env
+    scan_id, event_id, _ = queue_scan(factory, spool, user_id)
+    base_time = datetime.now(timezone.utc)
+    clock = [base_time]
+    monkeypatch.setattr(worker, "_utcnow", lambda: clock[0])
+    claim = worker._claim_one(factory)
+    assert claim is not None
+    clock[0] += timedelta(seconds=worker.LEASE_SECONDS + 1)
+
+    assert worker._finish_success(factory, claim, [{"id": "expired-result"}]) is False
+    assert scan_for(factory, scan_id).findings == []
+    assert event_for(factory, event_id).status == "processing"
+
+
+def test_zero_scan_rows_cancels_event_and_discards_results(worker_env):
+    factory, spool, user_id = worker_env
+    scan_id, event_id, _ = queue_scan(factory, spool, user_id)
+    claim = worker._claim_one(factory)
+    assert claim is not None
+    with factory() as db:
+        db.delete(db.get(Scan, scan_id))
+        db.commit()
+
+    assert worker._finish_success(factory, claim, [{"id": "orphaned-result"}]) is False
+    assert event_for(factory, event_id).status == "cancelled"
+
+
+def test_expired_event_at_attempt_limit_is_dead_without_running(worker_env, monkeypatch):
+    factory, spool, user_id = worker_env
+    scan_id, event_id, _ = queue_scan(factory, spool, user_id)
+    base_time = datetime.now(timezone.utc)
+    calls = []
+    with factory() as db:
+        event = db.get(Outbox, event_id)
+        event.status = "processing"
+        event.claim_token = "expired-owner"
+        event.lease_expires_at = base_time - timedelta(seconds=1)
+        event.available_at = base_time - timedelta(seconds=1)
+        event.attempts = worker.MAX_ATTEMPTS
+        db.commit()
+    monkeypatch.setattr(worker, "_utcnow", lambda: base_time)
+    monkeypatch.setattr(worker, "scan_directory", lambda root: calls.append(1) or [])
+
+    assert worker.process_one(factory, spool) is True
+    assert calls == []
+    assert event_for(factory, event_id).status == "dead"
+    assert scan_for(factory, scan_id).status == "failed"
+
+
+def test_claim_database_error_is_logged(worker_env, monkeypatch, caplog):
+    factory, spool, _ = worker_env
+    error = OperationalError("claim", {}, RuntimeError("db unavailable"))
+    monkeypatch.setattr(worker, "_claim_one", lambda _factory: (_ for _ in ()).throw(error))
+    with caplog.at_level(logging.ERROR, logger="app.worker"):
+        assert worker.process_one(factory, spool) is False
+    assert "outbox claim failed" in caplog.text
+
+
 def test_worker_killed_mid_scan_is_reclaimed_after_lease_expires(worker_env, monkeypatch):
     factory, spool, user_id = worker_env
     scan_id, event_id, upload_path = queue_scan(factory, spool, user_id)
@@ -195,7 +287,7 @@ def test_missing_zip_fails_permanently(worker_env):
     assert scan_for(factory, scan_id).status == "failed"
 
 
-def test_temporary_failure_becomes_dead_on_third_attempt(worker_env, monkeypatch):
+def test_temporary_failure_becomes_dead_after_three_retries(worker_env, monkeypatch):
     factory, spool, user_id = worker_env
     scan_id, event_id, _ = queue_scan(factory, spool, user_id)
     clock = [datetime.now(timezone.utc)]
@@ -249,7 +341,7 @@ def test_existing_outbox_schema_is_upgraded_idempotently(tmp_path):
     upgrade_outbox_schema(engine)
     with engine.connect() as connection:
         rows = connection.exec_driver_sql("SELECT id, status, available_at, finished_at FROM outbox ORDER BY id").all()
-    assert rows[0][1] == "pending" and rows[0][2] is not None
+    assert rows[0][1] == "cancelled" and rows[0][2] is not None
     assert rows[1][1] == "done" and rows[1][3] is not None
     engine.dispose()
 

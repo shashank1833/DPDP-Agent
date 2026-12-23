@@ -1,8 +1,9 @@
-"""Local outbox worker for scans. Production should run each scan in a restricted sandbox."""
+"""Outbox worker for scans. Production should run each scan in a restricted sandbox."""
 
 from __future__ import annotations
 
 import argparse
+import logging
 import os
 import stat
 import tempfile
@@ -15,7 +16,6 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 
 from sqlalchemy import and_, or_, select, update
-from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker
 
 from .db import Outbox, Scan, make_engine, make_session_factory
@@ -23,11 +23,12 @@ from .main import MAX_ARCHIVE_FILES, MAX_EXTRACTED_BYTES
 from .scanner import scan_directory
 
 MAX_ATTEMPTS = 4  # initial attempt plus up to three retries
-LEASE_SECONDS = 30
-HEARTBEAT_SECONDS = 10
+LEASE_SECONDS = float(os.getenv("DPDP_WORKER_LEASE_SECONDS", "30"))
+HEARTBEAT_SECONDS = float(os.getenv("DPDP_WORKER_HEARTBEAT_SECONDS", "10"))
 RETRY_BACKOFF_SECONDS = (1, 5, 15)
 DEAD_UPLOAD_RETENTION = timedelta(days=7)
 ORPHAN_UPLOAD_RETENTION = timedelta(hours=24)
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -37,10 +38,26 @@ class Claim:
     payload: dict
     token: str
     attempt: int
+    scan_id: int | None
+    user_id: int | None
+    upload_id: str | None
+    exhausted: bool = False
 
 
 class PermanentScanError(Exception):
     """The source upload is invalid and retrying cannot fix it."""
+
+
+def _claim_conditions(claim: Claim):
+    return (
+        Outbox.id == claim.event_id,
+        Outbox.status == "processing",
+        Outbox.claim_token == claim.token,
+        Outbox.scan_id == claim.scan_id,
+        Outbox.user_id == claim.user_id,
+        Outbox.upload_id == claim.upload_id,
+        Outbox.lease_expires_at > _utcnow(),
+    )
 
 
 def _utcnow() -> datetime:
@@ -71,38 +88,52 @@ def _claim_one(factory: sessionmaker) -> Claim | None:
     )
 
     with factory() as db:
-        if mysql8:
-            event = db.scalar(
-                select(Outbox).where(eligible).order_by(Outbox.id).limit(1).with_for_update(skip_locked=True)
-            )
-            if event is None:
-                return None
-            event.status = "processing"
-            event.claim_token = token
-            event.lease_expires_at = now + timedelta(seconds=LEASE_SECONDS)
-            event.attempts += 1
-            claim = Claim(event.id, event.event_type, dict(event.payload), token, event.attempts)
-            db.commit()
-            return claim
-
-        candidate = db.scalar(select(Outbox.id).where(eligible).order_by(Outbox.id).limit(1))
-        if candidate is None:
+        query = select(Outbox).where(eligible).order_by(Outbox.id).limit(1)
+        event = db.scalar(query.with_for_update(skip_locked=True) if mysql8 else query)
+        if event is None:
             return None
+
+        binding = {
+            "event_id": event.id,
+            "event_type": event.event_type,
+            "payload": dict(event.payload),
+            "scan_id": event.scan_id,
+            "user_id": event.user_id,
+            "upload_id": event.upload_id,
+        }
+        if event.attempts >= MAX_ATTEMPTS:
+            result = db.execute(
+                update(Outbox)
+                .where(Outbox.id == event.id, eligible, Outbox.attempts >= MAX_ATTEMPTS)
+                .values(status="dead", processed_at=now, finished_at=now,
+                        claim_token=None, lease_expires_at=None)
+                .execution_options(synchronize_session=False)
+            )
+            if result.rowcount != 1:
+                db.rollback()
+                return None
+            if binding["scan_id"] is not None and binding["user_id"] is not None:
+                db.execute(
+                    update(Scan)
+                    .where(Scan.id == binding["scan_id"], Scan.user_id == binding["user_id"])
+                    .values(status="failed", error="Scan worker lease expired after the retry limit.")
+                )
+            db.commit()
+            return Claim(binding["event_id"], binding["event_type"], binding["payload"], "",
+                         event.attempts, binding["scan_id"], binding["user_id"], binding["upload_id"], True)
+
         result = db.execute(
             update(Outbox)
-            .where(Outbox.id == candidate, eligible)
-            .values(
-                status="processing",
-                claim_token=token,
-                lease_expires_at=now + timedelta(seconds=LEASE_SECONDS),
-                attempts=Outbox.attempts + 1,
-            )
+            .where(Outbox.id == event.id, eligible, Outbox.attempts < MAX_ATTEMPTS)
+            .values(status="processing", claim_token=token,
+                    lease_expires_at=now + timedelta(seconds=LEASE_SECONDS), attempts=Outbox.attempts + 1)
+            .execution_options(synchronize_session=False)
         )
         if result.rowcount != 1:
             db.rollback()
             return None
-        event = db.get(Outbox, candidate)
-        claim = Claim(event.id, event.event_type, dict(event.payload), token, event.attempts)
+        claim = Claim(binding["event_id"], binding["event_type"], binding["payload"], token,
+                      event.attempts + 1, binding["scan_id"], binding["user_id"], binding["upload_id"])
         db.commit()
         return claim
 
@@ -112,9 +143,7 @@ def _renew_lease(factory: sessionmaker, claim: Claim) -> bool:
         result = db.execute(
             update(Outbox)
             .where(
-                Outbox.id == claim.event_id,
-                Outbox.status == "processing",
-                Outbox.claim_token == claim.token,
+                *_claim_conditions(claim),
             )
             .values(lease_expires_at=_utcnow() + timedelta(seconds=LEASE_SECONDS))
         )
@@ -138,13 +167,25 @@ def _set_scan_status(factory: sessionmaker, claim: Claim, status: str) -> bool:
     with factory() as db:
         result = db.execute(
             update(Outbox)
-            .where(Outbox.id == claim.event_id, Outbox.status == "processing", Outbox.claim_token == claim.token)
+            .where(*_claim_conditions(claim))
             .values(lease_expires_at=_utcnow() + timedelta(seconds=LEASE_SECONDS))
         )
         if result.rowcount != 1:
             db.rollback()
             return False
-        db.execute(update(Scan).where(Scan.id == int(claim.payload["scan_id"])).values(status=status, error=None))
+        scan_result = db.execute(
+            update(Scan).where(Scan.id == claim.scan_id, Scan.user_id == claim.user_id)
+            .values(status=status, error=None)
+        )
+        if scan_result.rowcount != 1:
+            db.execute(
+                update(Outbox).where(*_claim_conditions(claim)).values(
+                    status="cancelled", processed_at=_utcnow(), finished_at=_utcnow(),
+                    claim_token=None, lease_expires_at=None,
+                )
+            )
+            db.commit()
+            return False
         db.commit()
         return True
 
@@ -154,23 +195,30 @@ def _finish_success(factory: sessionmaker, claim: Claim, findings: list[dict]) -
     with factory() as db:
         result = db.execute(
             update(Outbox)
-            .where(Outbox.id == claim.event_id, Outbox.status == "processing", Outbox.claim_token == claim.token)
+            .where(*_claim_conditions(claim))
             .values(status="done", processed_at=now, finished_at=now, claim_token=None, lease_expires_at=None)
         )
         if result.rowcount != 1:
             db.rollback()
             return False
-        db.execute(
-            update(Scan).where(Scan.id == int(claim.payload["scan_id"])).values(
+        scan_result = db.execute(
+            update(Scan).where(Scan.id == claim.scan_id, Scan.user_id == claim.user_id).values(
                 findings=findings, status="complete", error=None
             )
         )
+        if scan_result.rowcount != 1:
+            db.execute(
+                update(Outbox).where(Outbox.id == claim.event_id, Outbox.status == "done")
+                .values(status="cancelled")
+            )
+            db.commit()
+            return False
         db.commit()
         return True
 
 
 def _finish_failure(factory: sessionmaker, claim: Claim, error: Exception) -> tuple[bool, bool]:
-    """Return (ownership retained, terminal). Retry temporary errors at most three attempts."""
+    """Retry temporary errors up to three times after the initial attempt."""
     permanent = isinstance(error, PermanentScanError)
     terminal = permanent or claim.attempt >= MAX_ATTEMPTS
     now = _utcnow()
@@ -189,14 +237,23 @@ def _finish_failure(factory: sessionmaker, claim: Claim, error: Exception) -> tu
     with factory() as db:
         result = db.execute(
             update(Outbox)
-            .where(Outbox.id == claim.event_id, Outbox.status == "processing", Outbox.claim_token == claim.token)
+            .where(*_claim_conditions(claim))
             .values(**values)
         )
         if result.rowcount != 1:
             db.rollback()
             return False, False
         scan_values = {"status": "failed", "error": str(error)[:500]} if terminal else {"status": "queued", "error": None}
-        db.execute(update(Scan).where(Scan.id == int(claim.payload["scan_id"])).values(**scan_values))
+        scan_result = db.execute(
+            update(Scan).where(Scan.id == claim.scan_id, Scan.user_id == claim.user_id).values(**scan_values)
+        )
+        if scan_result.rowcount != 1:
+            db.execute(
+                update(Outbox).where(Outbox.id == claim.event_id, Outbox.status.in_(("pending", "dead")))
+                .values(status="cancelled", processed_at=now, finished_at=now)
+            )
+            db.commit()
+            return False, False
         db.commit()
         return True, terminal
 
@@ -204,18 +261,36 @@ def _finish_failure(factory: sessionmaker, claim: Claim, error: Exception) -> tu
 def _remove_upload(spool_dir: Path, payload: dict) -> None:
     upload_id = payload.get("upload_id")
     if isinstance(upload_id, str) and len(upload_id) == 32 and all(ch in "0123456789abcdef" for ch in upload_id):
-        (spool_dir / f"{upload_id}.zip").unlink(missing_ok=True)
+        try:
+            (spool_dir / f"{upload_id}.zip").unlink(missing_ok=True)
+        except OSError:
+            logger.warning("scan upload cleanup deferred", extra={"upload_id": upload_id})
+
+
+def _remove_if_cancelled(factory: sessionmaker, spool_dir: Path, claim: Claim) -> None:
+    with factory() as db:
+        event = db.get(Outbox, claim.event_id)
+        cancelled = (
+            event is not None and event.status == "cancelled" and
+            event.scan_id == claim.scan_id and event.user_id == claim.user_id and
+            event.upload_id == claim.upload_id
+        )
+    if cancelled:
+        _remove_upload(spool_dir, {"upload_id": claim.upload_id})
 
 
 def _scan_claim(factory: sessionmaker, spool_dir: Path, claim: Claim) -> None:
-    scan_id = int(claim.payload["scan_id"])
-    upload_id = claim.payload.get("upload_id")
-    if not isinstance(upload_id, str) or len(upload_id) != 32 or any(ch not in "0123456789abcdef" for ch in upload_id):
+    upload_id = claim.upload_id
+    if (claim.scan_id is None or claim.user_id is None or
+            claim.payload.get("scan_id") != claim.scan_id or claim.payload.get("user_id") != claim.user_id or
+            claim.payload.get("upload_id") != upload_id or not isinstance(upload_id, str) or
+            len(upload_id) != 32 or any(ch not in "0123456789abcdef" for ch in upload_id)):
         raise PermanentScanError("Scan upload reference is invalid.")
     upload_path = spool_dir / f"{upload_id}.zip"
     if not upload_path.is_file():
         raise PermanentScanError("The scan upload is missing.")
     if not _set_scan_status(factory, claim, "fetching"):
+        _remove_if_cancelled(factory, spool_dir, claim)
         return
 
     with tempfile.TemporaryDirectory(prefix="dpdp-scan-") as temp_dir:
@@ -247,22 +322,27 @@ def _scan_claim(factory: sessionmaker, spool_dir: Path, claim: Claim) -> None:
             raise PermanentScanError("The scan upload is not a valid ZIP archive.") from exc
 
         if not _set_scan_status(factory, claim, "scanning"):
+            _remove_if_cancelled(factory, spool_dir, claim)
             return
         findings = scan_directory(root)
 
     if _finish_success(factory, claim, findings):
         _remove_upload(spool_dir, claim.payload)
+    else:
+        _remove_if_cancelled(factory, spool_dir, claim)
 
 
 def process_one(factory: sessionmaker, spool_dir: Path) -> bool:
     """Claim and process one job. Exceptions are persisted as retry or dead state."""
     try:
         claim = _claim_one(factory)
-    except OperationalError:
-        # SQLite may report a lock race while two local workers contend; next poll retries.
+    except Exception:
+        logger.exception("outbox claim failed")
         return False
     if claim is None:
         return False
+    if claim.exhausted:
+        return True
 
     stop = threading.Event()
     lost = threading.Event()
@@ -298,14 +378,16 @@ def cleanup_uploads(factory: sessionmaker, spool_dir: Path, now: datetime | None
         events = db.scalars(select(Outbox)).all()
         referenced: set[str] = set()
         for event in events:
-            upload_id = event.payload.get("upload_id") if isinstance(event.payload, dict) else None
+            upload_id = event.upload_id
             if not isinstance(upload_id, str) or len(upload_id) != 32:
                 continue
             if event.status == "done":
-                _remove_upload(spool_dir, event.payload)
+                _remove_upload(spool_dir, {"upload_id": upload_id})
+            elif event.status == "cancelled":
+                _remove_upload(spool_dir, {"upload_id": upload_id})
             elif event.status == "dead":
                 if event.finished_at and _aware_utc(event.finished_at) <= now - DEAD_UPLOAD_RETENTION:
-                    _remove_upload(spool_dir, event.payload)
+                    _remove_upload(spool_dir, {"upload_id": upload_id})
                 else:
                     # Dead uploads are retained for review even when their mtime is old.
                     referenced.add(upload_id)

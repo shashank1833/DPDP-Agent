@@ -4,7 +4,7 @@ import zipfile
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import event, select
+from sqlalchemy import create_engine, event, select
 from sqlalchemy.engine import URL
 from sqlalchemy.orm import Session as DbSession
 
@@ -115,6 +115,117 @@ def test_scan_review_history_and_user_isolation(client):
     assert client.delete(f"/api/scans/{scan['id']}", headers=auth(other["access_token"])).status_code == 404
     assert client.delete(f"/api/scans/{scan['id']}", headers=auth(owner["access_token"])).status_code == 204
     assert client.get(f"/api/scans/{scan['id']}", headers=auth(owner["access_token"])).status_code == 404
+
+
+def test_delete_scan_cancels_outbox_removes_upload_and_never_reuses_id(client):
+    from app.db import Outbox
+
+    owner = register(client)
+    headers = auth(owner["access_token"])
+    archive = make_zip({"src/profile.py": "email = value"})
+    queued = client.post("/api/scans", headers=headers, files={"file": ("source.zip", archive)}).json()
+    scan_id = queued["id"]
+    with client.app.state.session_factory() as db:
+        event = db.scalar(select(Outbox))
+        upload_id = event.payload["upload_id"]
+        upload_path = client.app.state.scan_spool_dir / f"{upload_id}.zip"
+
+    assert upload_path.exists()
+    assert client.delete(f"/api/scans/{scan_id}", headers=headers).status_code == 204
+    with client.app.state.session_factory() as db:
+        event = db.scalar(select(Outbox))
+        assert event.status == "cancelled"
+    assert not upload_path.exists()
+
+    second = client.post("/api/scans", headers=headers, files={"file": ("source.zip", archive)}).json()
+    assert second["id"] > scan_id
+
+
+def test_outbox_event_is_bound_to_scan_user_and_upload(client):
+    from app.db import Outbox
+
+    owner = register(client)
+    queued = client.post("/api/scans", headers=auth(owner["access_token"]),
+                         files={"file": ("source.zip", make_zip({"src/a.py": "email = value"}))}).json()
+    with client.app.state.session_factory() as db:
+        event = db.scalar(select(Outbox))
+        assert event.scan_id == queued["id"]
+        assert event.user_id == owner["user"]["id"]
+        assert event.upload_id == event.payload["upload_id"]
+
+
+def test_existing_sqlite_scan_table_is_upgraded_to_never_reuse_ids(tmp_path):
+    from app.db import Scan
+
+    database_path = tmp_path / "legacy-scan.db"
+    engine = create_engine(f"sqlite:///{database_path}")
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "CREATE TABLE users (id INTEGER PRIMARY KEY, email VARCHAR(320) NOT NULL, "
+            "password_hash VARCHAR(256) NOT NULL, created_at DATETIME NOT NULL)"
+        )
+        connection.exec_driver_sql(
+            "CREATE TABLE scans (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, filename VARCHAR(255) NOT NULL, "
+            "created_at DATETIME NOT NULL, status VARCHAR(32) NOT NULL, error TEXT, findings JSON NOT NULL, "
+            "FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE)"
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO users VALUES (1, 'legacy@example.test', 'test', '2026-01-01 00:00:00')"
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO scans VALUES (41, 1, 'legacy.zip', '2026-01-01 00:00:00', 'complete', NULL, '[]')"
+        )
+    engine.dispose()
+
+    app = create_app(f"sqlite:///{database_path}", scan_spool_dir=tmp_path / "spool")
+    with TestClient(app):
+        with app.state.session_factory() as db:
+            db.delete(db.get(Scan, 41))
+            db.commit()
+            next_scan = Scan(user_id=1, filename="new.zip", status="queued", findings=[])
+            db.add(next_scan)
+            db.commit()
+            assert next_scan.id > 41
+        with app.state.session_factory() as db:
+            ddl = db.connection().exec_driver_sql(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='scans'"
+            ).scalar_one()
+        assert "AUTOINCREMENT" in ddl.upper()
+
+
+def test_delete_scan_while_worker_is_scanning_discards_results(client, monkeypatch):
+    import threading
+
+    import app.worker as worker
+    from app.db import Outbox
+
+    owner = register(client)
+    headers = auth(owner["access_token"])
+    archive = make_zip({"src/profile.py": "email = value"})
+    queued = client.post("/api/scans", headers=headers, files={"file": ("source.zip", archive)}).json()
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_scan(root):
+        entered.set()
+        assert release.wait(3)
+        return [{"id": "should-not-publish"}]
+
+    monkeypatch.setattr(worker, "scan_directory", slow_scan)
+    process = threading.Thread(target=worker.process_one,
+                               args=(client.app.state.session_factory, client.app.state.scan_spool_dir))
+    process.start()
+    assert entered.wait(3)
+    assert client.delete(f"/api/scans/{queued['id']}", headers=headers).status_code == 204
+    release.set()
+    process.join(3)
+    assert not process.is_alive()
+
+    assert client.get(f"/api/scans/{queued['id']}", headers=headers).status_code == 404
+    with client.app.state.session_factory() as db:
+        event = db.scalar(select(Outbox))
+        assert event.status == "cancelled"
+        assert event.claim_token is None
 
 
 def test_scan_rejects_invalid_and_malicious_archives(client):

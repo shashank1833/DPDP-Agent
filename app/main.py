@@ -16,11 +16,11 @@ from fastapi import Depends, FastAPI, File, Header, HTTPException, Response, Upl
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session as DbSession
 
-from .db import Base, Outbox, Scan, Session, User, make_engine, make_session_factory, upgrade_outbox_schema
+from .db import Base, Outbox, Scan, Session, User, make_engine, make_session_factory, upgrade_outbox_schema, upgrade_scan_ids
 from .scanner import scan_directory
 from .security import hash_password, new_session_token, token_digest, verify_password
 
@@ -101,6 +101,7 @@ def create_app(database_url: str | None = None, scan_spool_dir: str | Path | Non
     @asynccontextmanager
     async def lifespan(application: FastAPI):
         Base.metadata.create_all(engine)
+        upgrade_scan_ids(engine)
         upgrade_outbox_schema(engine)
         spool_dir.mkdir(parents=True, exist_ok=True)
         application.state.scan_spool_dir = spool_dir
@@ -214,7 +215,13 @@ def create_app(database_url: str | None = None, scan_spool_dir: str | Path | Non
             record = Scan(user_id=user.id, filename=filename[:255], status="queued", findings=[])
             db.add(record)
             db.flush()
-            db.add(Outbox(event_type="scan.requested", payload={"scan_id": record.id, "upload_id": upload_id}))
+            db.add(Outbox(
+                event_type="scan.requested",
+                scan_id=record.id,
+                user_id=user.id,
+                upload_id=upload_id,
+                payload={"scan_id": record.id, "user_id": user.id, "upload_id": upload_id},
+            ))
             db.commit()
         except Exception:
             try:
@@ -261,8 +268,24 @@ def create_app(database_url: str | None = None, scan_spool_dir: str | Path | Non
     @application.delete("/api/scans/{scan_id}", status_code=204)
     def delete_scan(scan_id: int, user: User = Depends(current_user),
                     db: DbSession = Depends(get_db)) -> Response:
-        db.delete(owned_scan(scan_id, user, db))
+        record = owned_scan(scan_id, user, db)
+        now = datetime.now(timezone.utc)
+        events = db.scalars(select(Outbox).where(Outbox.scan_id == record.id, Outbox.user_id == user.id)).all()
+        upload_ids = {event.upload_id for event in events if event.upload_id}
+        db.execute(
+            update(Outbox)
+            .where(Outbox.scan_id == record.id, Outbox.user_id == user.id)
+            .values(status="cancelled", processed_at=now, finished_at=now, claim_token=None, lease_expires_at=None)
+        )
+        db.delete(record)
         db.commit()
+        for upload_id in upload_ids:
+            if len(upload_id) == 32 and all(ch in "0123456789abcdef" for ch in upload_id):
+                try:
+                    (spool_dir / f"{upload_id}.zip").unlink(missing_ok=True)
+                except OSError:
+                    # The worker's cancelled-event cleanup retries if a file is still open.
+                    pass
         return Response(status_code=204)
 
     @application.patch("/api/scans/{scan_id}/findings")
