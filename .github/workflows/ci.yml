@@ -21,7 +21,7 @@ jobs:
           python -m pytest -q --tb=short 2>&1 | tee "$RUNNER_TEMP/api-pytest.log"
           test_status=${PIPESTATUS[0]}
           if [ "$test_status" -ne 0 ]; then
-            while IFS= read -r line; do echo "::error title=API pytest::$line"; done < "$RUNNER_TEMP/api-pytest.log"
+            tail -n 8 "$RUNNER_TEMP/api-pytest.log" | while IFS= read -r line; do echo "::error title=API pytest::$line"; done
           fi
           exit "$test_status"
       - run: python -m compileall -q app tests
@@ -57,7 +57,7 @@ jobs:
           python -m pytest -q --tb=short tests/test_mysql_workers.py tests/test_auth_concurrency.py 2>&1 | tee "$RUNNER_TEMP/mysql-pytest.log"
           test_status=${PIPESTATUS[0]}
           if [ "$test_status" -ne 0 ]; then
-            while IFS= read -r line; do echo "::error title=MySQL pytest::$line"; done < "$RUNNER_TEMP/mysql-pytest.log"
+            tail -n 8 "$RUNNER_TEMP/mysql-pytest.log" | while IFS= read -r line; do echo "::error title=MySQL pytest::$line"; done
           fi
           exit "$test_status"
 
