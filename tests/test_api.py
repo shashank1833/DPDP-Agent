@@ -100,6 +100,34 @@ def test_login_throttles_by_account_and_ip(client):
     assert limited.headers["retry-after"] == "900"
 
 
+def test_login_account_limit_applies_across_source_ips(client):
+    register(client, "account-limit@example.test")
+    with TestClient(client.app, client=("203.0.113.10", 1000)) as remote:
+        for _ in range(5):
+            response = remote.post("/api/auth/login", json={
+                "email": "account-limit@example.test", "password": "wrong-password-123",
+            })
+            assert response.status_code == 401
+    with TestClient(client.app, client=("203.0.113.11", 1001)) as remote:
+        limited = remote.post("/api/auth/login", json={
+            "email": "account-limit@example.test", "password": PASSWORD,
+        })
+    assert limited.status_code == 429
+
+
+def test_login_ip_limit_applies_across_accounts(client):
+    register(client, "valid-ip-limit@example.test")
+    for index in range(5):
+        response = client.post("/api/auth/login", json={
+            "email": f"unknown-{index}@example.test", "password": "wrong-password-123",
+        })
+        assert response.status_code == 401
+    limited = client.post("/api/auth/login", json={
+        "email": "valid-ip-limit@example.test", "password": PASSWORD,
+    })
+    assert limited.status_code == 429
+
+
 def test_expired_session_is_rejected(client):
     from datetime import datetime, timedelta, timezone
     from sqlalchemy import select
