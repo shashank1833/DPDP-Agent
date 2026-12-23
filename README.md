@@ -52,7 +52,7 @@ npm audit --audit-level=high
 ```
 
 GitHub Actions runs the same Python and web checks from `.github/workflows/ci.yml`.
-Its `mysql-workers` job starts a `mysql:8` service and runs the two-process lease-precision test.
+Its `mysql-workers` job starts a `mysql:8` service and runs the two-process lease-precision test plus parallel authentication, escalation and quiet-period reset tests.
 
 ## Project map
 
@@ -72,4 +72,4 @@ The product is not ready for public hosting or production customer repositories.
 
 ### Client IP and reverse proxies
 
-Authentication throttling uses the socket peer address by default. If the API is behind a reverse proxy, set `DPDP_TRUSTED_PROXY_IPS` to the proxy's exact address or CIDR (comma-separated). The API reads `X-Forwarded-For` only when the direct socket peer matches one of those configured networks, and walks a forwarded proxy chain from right to left. Configure the trusted proxy to remove any client-supplied `X-Forwarded-For` header and write the verified client address itself (or append the actual address in a standard proxy chain). Never trust forwarded headers from arbitrary clients or expose the API directly while treating forwarded headers as authoritative.
+Authentication throttling uses the socket peer address by default. If the API is behind a reverse proxy, set `DPDP_TRUSTED_PROXY_IPS` to the proxy's exact address or CIDR (comma-separated). The API reads `X-Forwarded-For` only when the direct socket peer matches one of those configured networks, and walks a forwarded proxy chain from right to left. Configure the trusted proxy to remove any client-supplied `X-Forwarded-For` header and write the verified client address itself (or append the actual address in a standard proxy chain). Never trust forwarded headers from arbitrary clients or expose the API directly while treating forwarded headers as authoritative. Also start Uvicorn with `--no-proxy-headers` so Uvicorn does not rewrite the peer address before the application's `DPDP_TRUSTED_PROXY_IPS` check; configure only the application's proxy trust rule.

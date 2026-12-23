@@ -181,11 +181,14 @@ def _reserve_auth_attempt_once(db: DbSession, keys: list[str]) -> int | None:
                     (AuthThrottle.blocked_until.is_(None) | expired_block),
                     (AuthThrottle.attempts < AUTH_ATTEMPT_LIMIT) | window_expired | expired_block,
                 )
-                .values(
-                    attempts=case((reset_counter, 1), else_=AuthThrottle.attempts + 1),
-                    window_started_at=case((reset_counter, now), else_=AuthThrottle.window_started_at),
-                    block_level=next_level,
-                    blocked_until=None,
+                # MySQL evaluates SET assignments left-to-right, so calculate
+                # block level before changing the fields its CASE expression reads.
+                .ordered_values(
+                    (AuthThrottle.block_level, next_level),
+                    (AuthThrottle.attempts, case((reset_counter, 1), else_=AuthThrottle.attempts + 1)),
+                    (AuthThrottle.window_started_at,
+                     case((reset_counter, now), else_=AuthThrottle.window_started_at)),
+                    (AuthThrottle.blocked_until, None),
                 )
             )
             if result.rowcount != 1:
