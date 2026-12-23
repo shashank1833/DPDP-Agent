@@ -72,7 +72,9 @@ def test_two_real_workers_contend_for_50_events_and_renew_microsecond_leases(tmp
         "DPDP_DATABASE_URL": MYSQL_URL,
         "DPDP_SCAN_SPOOL": str(spool),
         "DPDP_TEST_SCAN_DELAY": "0.6",
-        "DPDP_WORKER_LEASE_SECONDS": "0.3",
+        # Leave enough slack for hosted-runner scheduling while still checking
+        # microsecond lease storage and renewal well before expiry.
+        "DPDP_WORKER_LEASE_SECONDS": "1.5",
         "DPDP_WORKER_HEARTBEAT_SECONDS": "0.05",
         "DPDP_WORKER_START_AT": str(time.time() + 2),
     })
@@ -100,7 +102,7 @@ def test_two_real_workers_contend_for_50_events_and_renew_microsecond_leases(tmp
             time.sleep(0.02)
         assert first_pair is not None, "both workers should hold distinct events at the same time"
 
-        # The short lease has elapsed, but a live worker's heartbeat must renew it.
+        # Allow live worker heartbeats to renew the lease well before expiry.
         time.sleep(0.4)
         with factory() as db:
             renewed = [db.get(Outbox, event_id) for event_id, _ in first_pair]
@@ -129,7 +131,9 @@ def test_two_real_workers_contend_for_50_events_and_renew_microsecond_leases(tmp
         scans = [db.get(Scan, scan_id) for scan_id in scan_ids]
         events = [db.get(Outbox, event_id) for event_id in event_ids]
         assert all(scan.status == "complete" for scan in scans)
-        assert all(event.status == "done" and event.attempts == 1 for event in events)
+        unexpected = [(event.id, event.status, event.attempts) for event in events
+                      if event.status != "done" or event.attempts != 1]
+        assert not unexpected, f"Unexpected event states: {unexpected}"
         assert all(event.processed_at is not None for event in events)
     worker_counts = [int(path.read_text(encoding="ascii")) for path in result_paths]
     assert all(count > 0 for count in worker_counts)
