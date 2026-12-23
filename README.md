@@ -1,0 +1,70 @@
+# DPDP Fixer · local build
+
+DPDP Fixer is planned as a human-reviewed tool for locating personal-data handling questions in small-company software. It must never claim legal compliance or certification. The current workspace contains the original local scanner/API pilot plus the first React product slice: a marketing shell and `/styleguide` route. The wider product workflows are not implemented yet.
+
+## Start the local development app
+
+Prerequisites: Python 3.12+, Node.js 24+, and npm.
+
+In PowerShell, from this folder:
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+uvicorn app.main:app --host 127.0.0.1 --port 8001
+```
+
+In a second PowerShell window, start the local scan worker:
+
+```powershell
+python -m app.worker
+```
+
+In a third PowerShell window:
+
+```powershell
+cd web
+npm ci
+npm run dev
+```
+
+Open `http://127.0.0.1:5173/styleguide`. Vite proxies `/api` to the FastAPI service on port 8001. Port 8000 may already be occupied on this machine.
+
+The authenticated scanner UI is still served by FastAPI on port 8001. `POST /api/scans` validates the ZIP metadata, writes a queued scan and outbox event, and returns HTTP 202. The worker claims events with a token and lease, renews the lease during scanning, and only writes results while it still owns that token. Temporary failures get up to three retries (four total attempts) with backoff; invalid uploads fail immediately. Poll `GET /api/scans/{id}` until `complete` or `failed`. Successful uploads are deleted after the result commit. Dead-event ZIPs are retained for seven days; orphan ZIPs older than one day are removed by the worker cleanup loop. Extracted source lives in a temporary directory and is removed after scanning. The React page is not yet connected to the backend. Use synthetic repositories only.
+
+## Checks
+
+Backend:
+
+```powershell
+python -m pip install -r requirements-dev.txt
+python -m pytest -q
+```
+
+Frontend (from `web`):
+
+```powershell
+npm test
+npm run typecheck
+npm run build
+npm audit --audit-level=high
+```
+
+GitHub Actions runs the same Python and web checks from `.github/workflows/ci.yml`.
+
+## Project map
+
+- `ARCHITECTURE.md`: current slice, target architecture and trade-offs.
+- `web/src/styleguide/StyleguidePage.tsx`: `/styleguide` component showcase and theme toggle.
+- `web/src/styles.css`: design tokens, light/dark themes, responsive controls and typography.
+- `web/src/routes/App.tsx`: React Router routes and marketing shell.
+- `app/main.py`: current local API, authentication and source scan/review routes.
+- `app/worker.py`: local outbox polling worker for queued scans.
+- `app/db.py`: local SQLAlchemy models, including scan state and outbox.
+- `app/scanner.py`: heuristic scan rules; findings do not include source values.
+- `tests/` and `web/src/styleguide/StyleguidePage.test.tsx`: backend and frontend tests.
+
+## Safety boundary
+
+The product is not ready for public hosting or production customer repositories. The local worker polls the database outbox directly; production must relay events to isolated Redis queues and run scans in a no-network container with resource limits. The API pilot lacks email verification, MFA, login throttling, roles, tenant organisations, migrations and production operations controls. The React app is not connected to the API. GitHub integration, AI mapping, fix PRs, notice generation, data-request handling and the public website checker are not implemented yet.

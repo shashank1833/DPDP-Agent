@@ -1,0 +1,241 @@
+import io
+import stat
+import zipfile
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import event, select
+from sqlalchemy.engine import URL
+from sqlalchemy.orm import Session as DbSession
+
+from app.main import create_app
+
+PASSWORD = "a-very-long-test-password"
+
+
+@pytest.fixture
+def client(tmp_path):
+    app = create_app(URL.create("sqlite", database=str(tmp_path / "test.db")).render_as_string(hide_password=False),
+                     scan_spool_dir=tmp_path / "scan_jobs")
+    with TestClient(app) as test_client:
+        yield test_client
+
+
+def make_zip(entries: dict[str, str]) -> bytes:
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, content in entries.items():
+            archive.writestr(name, content)
+    return stream.getvalue()
+
+
+def register(client, email="owner@example.test"):
+    response = client.post("/api/auth/register", json={"email": email, "password": PASSWORD})
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def auth(token):
+    return {"Authorization": f"Bearer {token}"}
+
+
+def finish_scan(client, scan_id, token):
+    from app.worker import process_one
+
+    process_one(client.app.state.session_factory, client.app.state.scan_spool_dir)
+    response = client.get(f"/api/scans/{scan_id}", headers=auth(token))
+    return response
+
+
+def test_home_and_health(client):
+    assert client.get("/api/health").json() == {"status": "ok", "mode": "local-source-scan"}
+    assert "Find data-handling hotspots" in client.get("/").text
+
+
+def test_register_login_me_and_logout(client):
+    data = register(client, "  Owner@Example.Test ")
+    assert data["user"]["email"] == "owner@example.test"
+    assert client.get("/api/auth/me", headers=auth(data["access_token"])).status_code == 200
+    login = client.post("/api/auth/login", json={"email": "OWNER@example.test", "password": PASSWORD})
+    assert login.status_code == 200
+    assert client.post("/api/auth/logout", headers=auth(data["access_token"])).status_code == 200
+    assert client.get("/api/auth/me", headers=auth(data["access_token"])).status_code == 401
+
+
+def test_auth_rejects_duplicates_bad_password_and_short_password(client):
+    register(client)
+    assert client.post("/api/auth/register", json={"email": "owner@example.test", "password": PASSWORD}).status_code == 409
+    assert client.post("/api/auth/login", json={"email": "owner@example.test", "password": "wrong-password-123"}).status_code == 401
+    assert client.post("/api/auth/register", json={"email": "other@example.test", "password": "short"}).status_code == 422
+
+
+def test_expired_session_is_rejected(client):
+    from datetime import datetime, timedelta, timezone
+    from sqlalchemy import select
+    from app.db import Session
+
+    data = register(client)
+    factory = client.app.state.session_factory
+    with factory() as db:
+        session = db.scalar(select(Session))
+        session.expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+        db.commit()
+
+    assert client.get("/api/auth/me", headers=auth(data["access_token"])).status_code == 401
+
+
+def test_scan_requires_auth(client):
+    archive = make_zip({"src/profile.py": "email = value"})
+    assert client.post("/api/scans", files={"file": ("source.zip", archive)}).status_code == 401
+    assert client.get("/api/scans").status_code == 401
+
+
+def test_scan_review_history_and_user_isolation(client):
+    owner = register(client)
+    archive = make_zip({"src/profile.py": 'email = "private@example.test"\nlogger.info(email)\n'})
+    response = client.post("/api/scans", headers=auth(owner["access_token"]), files={"file": ("source.zip", archive)})
+    assert response.status_code == 202, response.text
+    queued = response.json()
+    assert queued["status"] == "queued"
+    scan = finish_scan(client, queued["id"], owner["access_token"]).json()
+    assert scan["status"] == "complete"
+    assert scan["finding_count"] >= 2
+    assert "private@example.test" not in response.text
+    finding_id = scan["findings"][0]["id"]
+    review = client.patch(f"/api/scans/{scan['id']}/findings", headers=auth(owner["access_token"]),
+                          json={"finding_id": finding_id, "status": "confirmed", "note": "Checked with app owner"})
+    assert review.status_code == 200
+    assert next(f for f in review.json()["findings"] if f["id"] == finding_id)["review_note"] == "Checked with app owner"
+    assert client.get("/api/scans", headers=auth(owner["access_token"])).json()[0]["id"] == scan["id"]
+
+    other = register(client, "other@example.test")
+    assert client.get(f"/api/scans/{scan['id']}", headers=auth(other["access_token"])).status_code == 404
+    assert client.patch(f"/api/scans/{scan['id']}/findings", headers=auth(other["access_token"]),
+                        json={"finding_id": finding_id, "status": "confirmed", "note": "no"}).status_code == 404
+    assert client.delete(f"/api/scans/{scan['id']}", headers=auth(other["access_token"])).status_code == 404
+    assert client.delete(f"/api/scans/{scan['id']}", headers=auth(owner["access_token"])).status_code == 204
+    assert client.get(f"/api/scans/{scan['id']}", headers=auth(owner["access_token"])).status_code == 404
+
+
+def test_scan_rejects_invalid_and_malicious_archives(client):
+    owner = register(client)
+    headers = auth(owner["access_token"])
+    assert client.post("/api/scans", headers=headers, files={"file": ("source.txt", b"hello")}).status_code == 400
+    assert client.post("/api/scans", headers=headers, files={"file": ("source.zip", b"not zip")}).status_code == 400
+    traversal = make_zip({"../outside.py": "email = value"})
+    assert client.post("/api/scans", headers=headers, files={"file": ("source.zip", traversal)}).status_code == 400
+
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, "w") as archive:
+        info = zipfile.ZipInfo("link.py")
+        info.create_system = 3
+        info.external_attr = (stat.S_IFLNK | 0o777) << 16
+        archive.writestr(info, "../outside.py")
+    assert client.post("/api/scans", headers=headers, files={"file": ("source.zip", stream.getvalue())}).status_code == 400
+
+
+def test_scan_enforces_archive_entry_and_expanded_limits(client, monkeypatch):
+    import app.main as main_module
+
+    owner = register(client)
+    headers = auth(owner["access_token"])
+    monkeypatch.setattr(main_module, "MAX_ARCHIVE_FILES", 1)
+    two_files = make_zip({"one.py": "email = value", "two.py": "phone = value"})
+    assert client.post("/api/scans", headers=headers, files={"file": ("source.zip", two_files)}).status_code == 413
+    monkeypatch.setattr(main_module, "MAX_ARCHIVE_FILES", 3000)
+    monkeypatch.setattr(main_module, "MAX_EXTRACTED_BYTES", 5)
+    expanded = make_zip({"one.py": "email = value"})
+    assert client.post("/api/scans", headers=headers, files={"file": ("source.zip", expanded)}).status_code == 413
+
+
+def test_scan_enforces_upload_byte_limit(client, monkeypatch):
+    import app.main as main_module
+
+    owner = register(client)
+    monkeypatch.setattr(main_module, "MAX_UPLOAD_BYTES", 5)
+    assert client.post("/api/scans", headers=auth(owner["access_token"]),
+                       files={"file": ("source.zip", b"x" * 6)}).status_code == 413
+
+
+def test_commit_failure_checks_new_session_before_upload_cleanup(client):
+    from app.db import Outbox, Scan
+
+    owner = register(client)
+    archive = make_zip({"src/profile.py": "email = value"})
+
+    def fail_before_commit(session):
+        raise RuntimeError("simulated commit failure")
+
+    event.listen(DbSession, "before_commit", fail_before_commit)
+    try:
+        with pytest.raises(RuntimeError, match="simulated commit failure"):
+            client.post("/api/scans", headers=auth(owner["access_token"]),
+                        files={"file": ("source.zip", archive)})
+    finally:
+        event.remove(DbSession, "before_commit", fail_before_commit)
+
+    with client.app.state.session_factory() as db:
+        assert db.scalar(select(Scan)) is None
+        assert db.scalar(select(Outbox)) is None
+    assert list(client.app.state.scan_spool_dir.glob("*.zip")) == []
+
+
+def test_commit_that_raises_after_persisting_preserves_upload(client):
+    from app.db import Outbox, Scan
+
+    owner = register(client)
+    archive = make_zip({"src/profile.py": "email = value"})
+
+    def fail_after_commit(session):
+        raise RuntimeError("simulated lost commit acknowledgement")
+
+    event.listen(DbSession, "after_commit", fail_after_commit)
+    try:
+        with pytest.raises(RuntimeError, match="simulated lost commit acknowledgement"):
+            client.post("/api/scans", headers=auth(owner["access_token"]),
+                        files={"file": ("source.zip", archive)})
+    finally:
+        event.remove(DbSession, "after_commit", fail_after_commit)
+
+    with client.app.state.session_factory() as db:
+        scan = db.scalar(select(Scan))
+        outbox = db.scalar(select(Outbox))
+        assert scan is not None and outbox is not None
+        upload_id = outbox.payload["upload_id"]
+    assert (client.app.state.scan_spool_dir / f"{upload_id}.zip").exists()
+
+
+def test_refresh_failure_after_commit_does_not_delete_upload(client, monkeypatch):
+    from app.db import Outbox, Scan
+
+    owner = register(client)
+    archive = make_zip({"src/profile.py": "email = value"})
+
+    def fail_refresh(self, instance, attribute_names=None, with_for_update=None):
+        raise RuntimeError("simulated refresh failure")
+
+    monkeypatch.setattr(DbSession, "refresh", fail_refresh)
+    with pytest.raises(RuntimeError, match="simulated refresh failure"):
+        client.post("/api/scans", headers=auth(owner["access_token"]),
+                    files={"file": ("source.zip", archive)})
+
+    with client.app.state.session_factory() as db:
+        scan = db.scalar(select(Scan))
+        outbox = db.scalar(select(Outbox))
+        assert scan is not None and outbox is not None
+        upload_id = outbox.payload["upload_id"]
+    assert (client.app.state.scan_spool_dir / f"{upload_id}.zip").exists()
+
+
+def test_review_validates_status_and_note_limit(client):
+    owner = register(client)
+    archive = make_zip({"src/profile.py": "email = value"})
+    queued = client.post("/api/scans", headers=auth(owner["access_token"]), files={"file": ("source.zip", archive)}).json()
+    scan = finish_scan(client, queued["id"], owner["access_token"]).json()
+    finding_id = scan["findings"][0]["id"]
+    invalid = client.patch(f"/api/scans/{scan['id']}/findings", headers=auth(owner["access_token"]),
+                           json={"finding_id": finding_id, "status": "approved", "note": "x"})
+    assert invalid.status_code == 422
+    too_long = client.patch(f"/api/scans/{scan['id']}/findings", headers=auth(owner["access_token"]),
+                            json={"finding_id": finding_id, "status": "confirmed", "note": "x" * 1001})
+    assert too_long.status_code == 422
