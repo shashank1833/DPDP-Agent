@@ -41,7 +41,16 @@ jobs:
           python-version: "3.12"
           cache: pip
       - run: python -m pip install -r requirements.txt -r requirements-dev.txt
-      - run: python -m pytest -q tests/test_mysql_workers.py tests/test_auth_concurrency.py
+      - name: Run MySQL and auth tests
+        shell: bash
+        run: |
+          set +e
+          python -m pytest -q --tb=short tests/test_mysql_workers.py tests/test_auth_concurrency.py 2>&1 | tee "$RUNNER_TEMP/mysql-pytest.log"
+          test_status=${PIPESTATUS[0]}
+          if [ "$test_status" -ne 0 ]; then
+            tail -n 12 "$RUNNER_TEMP/mysql-pytest.log" | while IFS= read -r line; do echo "::error title=MySQL pytest::$line"; done
+          fi
+          exit "$test_status"
 
   web:
     runs-on: ubuntu-latest
