@@ -78,7 +78,7 @@ class Outbox(Base):
 
 def make_engine(database_url: str):
     if database_url.startswith("sqlite"):
-        return create_engine(database_url, connect_args={"check_same_thread": False})
+        return create_engine(database_url, connect_args={"check_same_thread": False, "timeout": 30})
     return create_engine(database_url, pool_pre_ping=True)
 
 

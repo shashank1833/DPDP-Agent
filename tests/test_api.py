@@ -150,7 +150,7 @@ def test_retry_after_reports_remaining_block_time(client):
 
 def test_quiet_period_resets_ip_backoff_and_prunes_stale_rows(client):
     from app.db import AuthThrottle
-    from app.main import _throttle_keys
+    from app.main import _purge_stale_auth_throttles, _throttle_keys
 
     email = "quiet-reset@example.test"
     register(client, email)
@@ -166,6 +166,7 @@ def test_quiet_period_resets_ip_backoff_and_prunes_stale_rows(client):
     response = client.post("/api/auth/login", json={"email": email, "password": "wrong-password-123"})
     assert response.status_code == 401
     with client.app.state.session_factory() as db:
+        _purge_stale_auth_throttles(db, datetime.now(timezone.utc))
         row = db.get(AuthThrottle, ip_key)
         assert row is not None and row.block_level == 0 and row.attempts == 1
         assert db.get(AuthThrottle, "stale-auth-throttle-row") is None

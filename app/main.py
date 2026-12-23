@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import ipaddress
+import asyncio
 import os
 import stat
 import uuid
@@ -20,7 +21,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import case, delete, select, update
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session as DbSession
 
 from .db import AuthThrottle, Base, Outbox, Scan, Session, User, make_engine, make_session_factory, upgrade_outbox_schema, upgrade_scan_ids
@@ -121,6 +122,21 @@ def _client_ip(request: Request) -> str:
 
 
 def _reserve_auth_attempt(db: DbSession, keys: list[str]) -> int | None:
+    for attempt in range(5):
+        try:
+            return _reserve_auth_attempt_once(db, keys)
+        except OperationalError as exc:
+            db.rollback()
+            error_text = str(exc).lower()
+            retryable = any(marker in error_text for marker in ("deadlock", "lock wait timeout", "database is locked"))
+            if not retryable or attempt == 4:
+                raise
+            import time
+            time.sleep(0.01 * (2 ** attempt))
+    raise RuntimeError("Authentication reservation retry loop exhausted")
+
+
+def _reserve_auth_attempt_once(db: DbSession, keys: list[str]) -> int | None:
     """Atomically reserve both account and IP capacity before expensive work.
 
     Returns remaining Retry-After seconds when denied, otherwise None.
@@ -175,14 +191,18 @@ def _reserve_auth_attempt(db: DbSession, keys: list[str]) -> int | None:
         for row in rows:
             if row.attempts >= AUTH_ATTEMPT_LIMIT:
                 row.blocked_until = now + AUTH_BLOCK * (2 ** row.block_level)
-        db.execute(delete(AuthThrottle).where(
-            AuthThrottle.window_started_at < quiet_cutoff,
-        ).execution_options(synchronize_session=False))
         db.commit()
         return None
     except Exception:
         db.rollback()
         raise
+
+
+def _purge_stale_auth_throttles(db: DbSession, now: datetime) -> None:
+    db.execute(delete(AuthThrottle).where(
+        AuthThrottle.window_started_at < now - timedelta(hours=24),
+    ).execution_options(synchronize_session=False))
+    db.commit()
 
 
 def _retry_after(db: DbSession, keys: list[str], now: datetime) -> int:
@@ -240,7 +260,29 @@ def create_app(database_url: str | None = None, scan_spool_dir: str | Path | Non
         upgrade_outbox_schema(engine)
         spool_dir.mkdir(parents=True, exist_ok=True)
         application.state.scan_spool_dir = spool_dir
+
+        def purge_stale_rows() -> None:
+            with factory() as db:
+                _purge_stale_auth_throttles(db, datetime.now(timezone.utc))
+
+        purge_stale_rows()
+
+        async def periodic_auth_cleanup() -> None:
+            while True:
+                await asyncio.sleep(3600)
+                try:
+                    purge_stale_rows()
+                except OperationalError:
+                    # A concurrent API instance may be writing; retry next hour.
+                    pass
+
+        cleanup_task = asyncio.create_task(periodic_auth_cleanup())
         yield
+        cleanup_task.cancel()
+        try:
+            await cleanup_task
+        except asyncio.CancelledError:
+            pass
         engine.dispose()
 
     application = FastAPI(title="DPDP Agent Local Pilot", version="0.2.0", lifespan=lifespan)
