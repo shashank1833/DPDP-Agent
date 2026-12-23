@@ -153,7 +153,12 @@ def _reserve_auth_attempt_once(db: DbSession, keys: list[str]) -> int | None:
             index_elements=[AuthThrottle.scope_key]
         ))
     elif dialect == "mysql":
-        db.execute(mysql_insert(AuthThrottle).values(values).prefix_with("IGNORE"))
+        # INSERT IGNORE can take shared duplicate-key locks and deadlock when
+        # parallel requests upgrade them to write locks. Use a no-op upsert in
+        # deterministic key order so each transaction owns its reservations.
+        for value in values:
+            statement = mysql_insert(AuthThrottle).values(value)
+            db.execute(statement.on_duplicate_key_update(scope_key=statement.inserted.scope_key))
     else:
         raise RuntimeError(f"Unsupported database for auth throttling: {dialect}")
 
