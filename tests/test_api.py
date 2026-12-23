@@ -70,6 +70,36 @@ def test_auth_rejects_duplicates_bad_password_and_short_password(client):
     assert client.post("/api/auth/register", json={"email": "other@example.test", "password": "short"}).status_code == 422
 
 
+def test_registration_throttles_by_source_ip_with_generic_backoff(client):
+    for index in range(5):
+        response = client.post("/api/auth/register", json={
+            "email": f"new-{index}@example.test", "password": PASSWORD,
+        })
+        assert response.status_code == 200
+    limited = client.post("/api/auth/register", json={
+        "email": "another@example.test", "password": PASSWORD,
+    })
+    assert limited.status_code == 429
+    assert limited.json()["detail"] == "Unable to process this request right now. Try again later."
+    assert limited.headers["retry-after"] == "900"
+
+
+def test_login_throttles_by_account_and_ip(client):
+    register(client, "throttle@example.test")
+    for _ in range(5):
+        response = client.post("/api/auth/login", json={
+            "email": "throttle@example.test", "password": "wrong-password-123",
+        })
+        assert response.status_code == 401
+        assert response.json()["detail"] == "Email or password is incorrect."
+    limited = client.post("/api/auth/login", json={
+        "email": "throttle@example.test", "password": PASSWORD,
+    })
+    assert limited.status_code == 429
+    assert limited.json()["detail"] == "Email or password is incorrect."
+    assert limited.headers["retry-after"] == "900"
+
+
 def test_expired_session_is_rejected(client):
     from datetime import datetime, timedelta, timezone
     from sqlalchemy import select

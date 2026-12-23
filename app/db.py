@@ -33,6 +33,17 @@ class Session(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
 
 
+class AuthThrottle(Base):
+    """Persistent per-scope authentication throttles shared by API processes."""
+    __tablename__ = "auth_throttles"
+
+    scope_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    window_started_at: Mapped[datetime] = mapped_column(utc_datetime_type())
+    blocked_until: Mapped[datetime | None] = mapped_column(utc_datetime_type(), nullable=True)
+    block_level: Mapped[int] = mapped_column(Integer, default=0)
+
+
 class Scan(Base):
     __tablename__ = "scans"
     __table_args__ = {"sqlite_autoincrement": True}

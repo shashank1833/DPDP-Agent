@@ -12,15 +12,15 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Literal
 
-from fastapi import Depends, FastAPI, File, Header, HTTPException, Response, UploadFile
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, Response, UploadFile
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session as DbSession
 
-from .db import Base, Outbox, Scan, Session, User, make_engine, make_session_factory, upgrade_outbox_schema, upgrade_scan_ids
+from .db import AuthThrottle, Base, Outbox, Scan, Session, User, make_engine, make_session_factory, upgrade_outbox_schema, upgrade_scan_ids
 from .scanner import scan_directory
 from .security import hash_password, new_session_token, token_digest, verify_password
 
@@ -30,6 +30,9 @@ MAX_EXTRACTED_BYTES = 50 * 1024 * 1024
 MAX_ARCHIVE_FILES = 3000
 SESSION_HOURS = 12
 DUMMY_PASSWORD_HASH = hash_password("constant-time-login-check-placeholder")
+AUTH_WINDOW = timedelta(minutes=15)
+AUTH_ATTEMPT_LIMIT = 5
+AUTH_BLOCK = timedelta(minutes=15)
 
 
 class Credentials(BaseModel):
@@ -75,6 +78,52 @@ def _as_utc(value: datetime) -> datetime:
 
 def _user_data(user: User) -> dict[str, object]:
     return {"id": user.id, "email": user.email, "created_at": user.created_at}
+
+
+def _throttle_keys(action: str, email: str, client_ip: str) -> list[str]:
+    # Persist only digests, not account identifiers or addresses.
+    import hashlib
+
+    values = (f"{action}:account:{email}", f"{action}:ip:{client_ip}")
+    return [hashlib.sha256(value.encode("utf-8")).hexdigest() for value in values]
+
+
+def _check_auth_throttle(db: DbSession, keys: list[str]) -> bool:
+    """Apply a 15 minute window, then exponential blocks after repeated lockouts."""
+    now = datetime.now(timezone.utc)
+    rows = {row.scope_key: row for row in db.scalars(
+        select(AuthThrottle).where(AuthThrottle.scope_key.in_(keys)).with_for_update()
+    ).all()}
+    return not any(row.blocked_until and _as_utc(row.blocked_until) > now for row in rows.values())
+
+
+def _record_auth_attempt(db: DbSession, keys: list[str]) -> None:
+    now = datetime.now(timezone.utc)
+    rows = {row.scope_key: row for row in db.scalars(
+        select(AuthThrottle).where(AuthThrottle.scope_key.in_(keys)).with_for_update()
+    ).all()}
+    for key in keys:
+        row = rows.get(key)
+        if row is None:
+            row = AuthThrottle(scope_key=key, attempts=0, window_started_at=now, block_level=0)
+            db.add(row)
+            rows[key] = row
+        if row.blocked_until and _as_utc(row.blocked_until) <= now:
+            row.block_level = min(row.block_level + 1, 6)
+            row.blocked_until = None
+            row.attempts = 0
+        if now - _as_utc(row.window_started_at) >= AUTH_WINDOW:
+            row.attempts = 0
+            row.window_started_at = now
+        row.attempts += 1
+        if row.attempts >= AUTH_ATTEMPT_LIMIT:
+            row.blocked_until = now + AUTH_BLOCK * (2 ** row.block_level)
+    db.commit()
+
+
+def _clear_auth_throttle(db: DbSession, keys: list[str]) -> None:
+    db.execute(delete(AuthThrottle).where(AuthThrottle.scope_key.in_(keys)))
+    db.commit()
 
 
 def _scan_data(scan: Scan) -> dict[str, object]:
@@ -129,8 +178,13 @@ def create_app(database_url: str | None = None, scan_spool_dir: str | Path | Non
         return {"status": "ok", "mode": "local-source-scan"}
 
     @application.post("/api/auth/register")
-    def register(credentials: Credentials, db: DbSession = Depends(get_db)) -> dict[str, object]:
+    def register(credentials: Credentials, request: Request, db: DbSession = Depends(get_db)) -> dict[str, object]:
         email = credentials.email.strip().lower()
+        keys = _throttle_keys("register", email, request.client.host if request.client else "unknown")
+        if not _check_auth_throttle(db, keys):
+            raise HTTPException(429, "Unable to process this request right now. Try again later.",
+                                headers={"Retry-After": str(int(AUTH_BLOCK.total_seconds()))})
+        _record_auth_attempt(db, keys)
         if "@" not in email or email.startswith("@") or email.endswith("@") or " " in email:
             raise HTTPException(422, "Enter a valid email address.")
         if db.scalar(select(User).where(User.email == email)):
@@ -150,12 +204,21 @@ def create_app(database_url: str | None = None, scan_spool_dir: str | Path | Non
         return {"access_token": token, "user": _user_data(user)}
 
     @application.post("/api/auth/login")
-    def login(credentials: Credentials, db: DbSession = Depends(get_db)) -> dict[str, object]:
+    def login(credentials: Credentials, request: Request, db: DbSession = Depends(get_db)) -> dict[str, object]:
         email = credentials.email.strip().lower()
+        keys = _throttle_keys("login", email, request.client.host if request.client else "unknown")
+        if not _check_auth_throttle(db, keys):
+            raise HTTPException(429, "Email or password is incorrect.",
+                                headers={"Retry-After": str(int(AUTH_BLOCK.total_seconds()))})
         user = db.scalar(select(User).where(User.email == email))
         password_ok = verify_password(credentials.password, user.password_hash if user else DUMMY_PASSWORD_HASH)
         if not user or not password_ok:
+            # Apply the failure independently to account and source address.
+            _record_auth_attempt(db, keys)
             raise HTTPException(401, "Email or password is incorrect.")
+        # A successful login should reset this account's failures, but must not
+        # let a valid account erase the source IP's failures against other users.
+        _clear_auth_throttle(db, keys[:1])
         token = new_session_token()
         db.add(Session(token_hash=token_digest(token), user_id=user.id,
                        expires_at=datetime.now(timezone.utc) + timedelta(hours=SESSION_HOURS)))
