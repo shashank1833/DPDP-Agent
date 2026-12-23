@@ -2,6 +2,7 @@ import io
 import stat
 import uuid
 import zipfile
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi.testclient import TestClient
@@ -126,6 +127,25 @@ def test_login_ip_limit_applies_across_accounts(client):
         "email": "valid-ip-limit@example.test", "password": PASSWORD,
     })
     assert limited.status_code == 429
+
+
+def test_retry_after_reports_remaining_block_time(client):
+    from app.main import _throttle_keys
+    from app.db import AuthThrottle
+
+    register(client, "retry-after@example.test")
+    account_key = _throttle_keys("login", "retry-after@example.test", "testclient")[0]
+    until = datetime.now(timezone.utc) + timedelta(minutes=30)
+    with client.app.state.session_factory() as db:
+        db.add(AuthThrottle(scope_key=account_key, attempts=5,
+                            window_started_at=datetime.now(timezone.utc),
+                            blocked_until=until, block_level=1))
+        db.commit()
+    response = client.post("/api/auth/login", json={
+        "email": "retry-after@example.test", "password": PASSWORD,
+    })
+    assert response.status_code == 429
+    assert int(response.headers["retry-after"]) in range(1798, 1801)
 
 
 def test_expired_session_is_rejected(client):
