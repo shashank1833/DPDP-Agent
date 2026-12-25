@@ -471,10 +471,10 @@ def test_mysql_audit_migration_requires_trigger_privilege_with_non_root_user():
     try:
         with admin_engine.begin() as conn:
             conn.exec_driver_sql(f"CREATE DATABASE `{db_name}`")
-            conn.exec_driver_sql(f"CREATE USER '{user_name}'@'%' IDENTIFIED BY '{user_pass}'")
+            conn.exec_driver_sql(f"CREATE USER '{user_name}'@'%%' IDENTIFIED BY '{user_pass}'")
             conn.exec_driver_sql(
                 f"GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, INDEX, ALTER, REFERENCES "
-                f"ON `{db_name}`.* TO '{user_name}'@'%'"
+                f"ON `{db_name}`.* TO '{user_name}'@'%%'"
             )
 
         db_root_url = parsed.set(database=db_name).render_as_string(hide_password=False)
@@ -503,7 +503,7 @@ def test_mysql_audit_migration_requires_trigger_privilege_with_non_root_user():
 
         # Now grant TRIGGER (and trust function creators for this test instance if binlog is on).
         with admin_engine.begin() as conn:
-            conn.exec_driver_sql(f"GRANT TRIGGER ON `{db_name}`.* TO '{user_name}'@'%'")
+            conn.exec_driver_sql(f"GRANT TRIGGER ON `{db_name}`.* TO '{user_name}'@'%%'")
             try:
                 conn.exec_driver_sql("SET GLOBAL log_bin_trust_function_creators = 1")
             except Exception:
@@ -537,6 +537,6 @@ def test_mysql_audit_migration_requires_trigger_privilege_with_non_root_user():
             check_engine.dispose()
     finally:
         with admin_engine.begin() as conn:
-            conn.exec_driver_sql(f"DROP USER IF EXISTS '{user_name}'@'%'")
+            conn.exec_driver_sql(f"DROP USER IF EXISTS '{user_name}'@'%%'")
             conn.exec_driver_sql(f"DROP DATABASE IF EXISTS `{db_name}`")
         admin_engine.dispose()
