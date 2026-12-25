@@ -7,6 +7,7 @@ import {
   createOrganisation,
   formatApiError,
   getMe,
+  listAuditLog,
   listMembers,
   listOrganisations,
   removeMember,
@@ -18,6 +19,7 @@ export function OrgsPage() {
   const [newOrgName, setNewOrgName] = useState("");
   const [memberEmail, setMemberEmail] = useState("");
   const [memberRole, setMemberRole] = useState<"owner" | "reviewer">("reviewer");
+  const [auditCursor, setAuditCursor] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const meQuery = useQuery({ queryKey: ["me"], queryFn: getMe, retry: false });
@@ -36,6 +38,12 @@ export function OrgsPage() {
     queryKey: ["members", activeOrgId],
     queryFn: () => listMembers(activeOrgId!),
     enabled: Boolean(meQuery.data) && activeOrgId !== null,
+  });
+
+  const auditQuery = useQuery({
+    queryKey: ["audit-log", activeOrgId, auditCursor],
+    queryFn: () => listAuditLog(activeOrgId!, 20, auditCursor),
+    enabled: Boolean(meQuery.data) && activeOrgId !== null && isOwner,
   });
 
   const createOrgMutation = useMutation({
@@ -137,7 +145,10 @@ export function OrgsPage() {
                 id="manage-org-select"
                 className="field min-h-[40px] py-1 text-sm"
                 value={activeOrgId ?? ""}
-                onChange={(event) => setSelectedOrgId(Number(event.target.value))}
+                onChange={(event) => {
+                  setSelectedOrgId(Number(event.target.value));
+                  setAuditCursor(null);
+                }}
               >
                 {orgs.map((org) => (
                   <option key={org.id} value={org.id}>
@@ -228,6 +239,55 @@ export function OrgsPage() {
             ))}
           </div>
         </section>
+
+        {isOwner ? (
+          <section aria-labelledby="audit-heading" className="rounded-xl border border-border bg-surface p-5">
+            <h2 id="audit-heading" className="font-serif text-xl font-semibold">
+              Audit log
+            </h2>
+            <p className="mt-1 text-sm text-muted">
+              Append-only activity history. Passwords, tokens, filenames, file contents, findings text, and review notes are never recorded.
+            </p>
+            <div className="mt-3 grid gap-2">
+              {(auditQuery.data?.items || []).map((entry) => (
+                <div key={entry.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border p-3 text-sm">
+                  <div className="min-w-0 flex-1">
+                    <code className="font-medium">{entry.action}</code>
+                    {entry.target_type && entry.target_id !== null ? (
+                      <span className="ml-2 text-xs text-muted">
+                        {entry.target_type} #{entry.target_id}
+                      </span>
+                    ) : null}
+                  </div>
+                  <span className="text-xs text-muted">{new Date(entry.created_at).toLocaleString()}</span>
+                </div>
+              ))}
+              {auditQuery.isSuccess && auditQuery.data.items.length === 0 ? (
+                <p className="text-sm text-muted">No audit entries yet.</p>
+              ) : null}
+            </div>
+            <div className="mt-4 flex flex-wrap gap-2">
+              {auditCursor !== null ? (
+                <button
+                  type="button"
+                  className="button button-secondary min-h-[36px] px-3 py-1 text-xs"
+                  onClick={() => setAuditCursor(null)}
+                >
+                  Newest
+                </button>
+              ) : null}
+              {auditQuery.data?.has_more && auditQuery.data.next_cursor !== null ? (
+                <button
+                  type="button"
+                  className="button button-secondary min-h-[36px] px-3 py-1 text-xs"
+                  onClick={() => setAuditCursor(auditQuery.data.next_cursor)}
+                >
+                  Older entries
+                </button>
+              ) : null}
+            </div>
+          </section>
+        ) : null}
       </div>
     </AppShell>
   );

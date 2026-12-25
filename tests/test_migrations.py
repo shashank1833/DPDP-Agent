@@ -449,3 +449,94 @@ def test_alembic_cli_upgrade_head_on_empty_and_legacy_mysql():
             conn.exec_driver_sql(f"DROP DATABASE IF EXISTS `{empty_db}`")
             conn.exec_driver_sql(f"DROP DATABASE IF EXISTS `{legacy_db}`")
         admin_engine.dispose()
+
+
+def test_mysql_audit_migration_requires_trigger_privilege_with_non_root_user():
+    import subprocess
+    import sys
+    from pathlib import Path
+    from sqlalchemy.engine import make_url
+    from sqlalchemy.exc import OperationalError
+
+    mysql_url = os.getenv("DPDP_TEST_MYSQL_URL")
+    if not mysql_url:
+        pytest.skip("DPDP_TEST_MYSQL_URL is only set by the MySQL CI job")
+
+    root = Path(__file__).resolve().parents[1]
+    parsed = make_url(mysql_url)
+    admin_engine = create_engine(parsed.set(database="mysql"))
+    db_name = f"dpdp_trig_{uuid.uuid4().hex[:10]}"
+    user_name = f"u_{uuid.uuid4().hex[:10]}"
+    user_pass = "NonRootTestPass!123"
+    try:
+        with admin_engine.begin() as conn:
+            conn.exec_driver_sql(f"CREATE DATABASE `{db_name}`")
+            conn.exec_driver_sql(f"CREATE USER '{user_name}'@'%' IDENTIFIED BY '{user_pass}'")
+            conn.exec_driver_sql(
+                f"GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, INDEX, ALTER, REFERENCES "
+                f"ON `{db_name}`.* TO '{user_name}'@'%'"
+            )
+
+        db_root_url = parsed.set(database=db_name).render_as_string(hide_password=False)
+        migrate_database(db_root_url, revision="0002_orgs_and_memberships")
+
+        non_root_url = parsed.set(
+            database=db_name, username=user_name, password=user_pass
+        ).render_as_string(hide_password=False)
+        env = os.environ.copy()
+        env["DPDP_DATABASE_URL"] = non_root_url
+        fail_res = subprocess.run(
+            [sys.executable, "-m", "alembic", "upgrade", "head"],
+            cwd=root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert fail_res.returncode != 0
+        assert "TRIGGER" in fail_res.stderr
+        check_engine = make_engine(db_root_url)
+        try:
+            assert "audit_log" not in set(inspect(check_engine).get_table_names())
+        finally:
+            check_engine.dispose()
+
+        # Now grant TRIGGER (and trust function creators for this test instance if binlog is on).
+        with admin_engine.begin() as conn:
+            conn.exec_driver_sql(f"GRANT TRIGGER ON `{db_name}`.* TO '{user_name}'@'%'")
+            try:
+                conn.exec_driver_sql("SET GLOBAL log_bin_trust_function_creators = 1")
+            except Exception:
+                pass
+
+        ok_res = subprocess.run(
+            [sys.executable, "-m", "alembic", "upgrade", "head"],
+            cwd=root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert ok_res.returncode == 0, f"non-root alembic upgrade failed:\n{ok_res.stderr}"
+
+        check_engine = make_engine(db_root_url)
+        try:
+            verify_schema_at_head(check_engine)
+            with check_engine.begin() as conn:
+                conn.exec_driver_sql(
+                    "INSERT INTO audit_log (org_id, actor_user_id, action, details, created_at) "
+                    "VALUES (1, 1, 'test.event', '{}', '2026-01-01 00:00:00')"
+                )
+            with pytest.raises(OperationalError, match="append-only"):
+                with check_engine.begin() as conn:
+                    conn.exec_driver_sql("UPDATE audit_log SET action = 'tampered'")
+            with pytest.raises(OperationalError, match="append-only"):
+                with check_engine.begin() as conn:
+                    conn.exec_driver_sql("DELETE FROM audit_log")
+        finally:
+            check_engine.dispose()
+    finally:
+        with admin_engine.begin() as conn:
+            conn.exec_driver_sql(f"DROP USER IF EXISTS '{user_name}'@'%'")
+            conn.exec_driver_sql(f"DROP DATABASE IF EXISTS `{db_name}`")
+        admin_engine.dispose()

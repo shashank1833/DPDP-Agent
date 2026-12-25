@@ -17,6 +17,7 @@ ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
         "scan:delete",
         "member:read",
         "member:manage",
+        "audit:read",
     }),
     "reviewer": frozenset({
         "scan:list",

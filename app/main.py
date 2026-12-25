@@ -27,6 +27,7 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session as DbSession
 
 from .db import (
+    AuditLog,
     AuthThrottle,
     Membership,
     Organisation,
@@ -56,6 +57,7 @@ SESSION_COOKIE_NAME = "dpdp_session"
 CSRF_COOKIE_NAME = "dpdp_csrf"
 CSRF_HEADER_NAME = "X-CSRF-Token"
 SKIPPED_FINDINGS_RULE = "scanner_skipped_findings"
+AUTH_AUDIT_ACTIONS = ("auth.login.succeeded", "auth.login.failed", "auth.logout")
 DUMMY_PASSWORD_HASH = hash_password("constant-time-login-check-placeholder")
 AUTH_WINDOW = timedelta(minutes=15)
 AUTH_ATTEMPT_LIMIT = 5
@@ -161,6 +163,29 @@ def require_csrf(
 
 def _as_utc(value: datetime) -> datetime:
     return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+
+
+def _record_audit(
+    db: DbSession,
+    *,
+    action: str,
+    org_id: int | None = None,
+    actor_user_id: int | None = None,
+    target_type: str | None = None,
+    target_id: int | None = None,
+    details: dict[str, object] | None = None,
+) -> None:
+    """Append an audit entry in the caller's transaction. Never pass secrets, filenames, or text."""
+    db.add(
+        AuditLog(
+            org_id=org_id,
+            actor_user_id=actor_user_id,
+            action=action,
+            target_type=target_type,
+            target_id=target_id,
+            details=dict(details) if details else {},
+        )
+    )
 
 
 def _user_data(db: DbSession, user: User) -> dict[str, object]:
@@ -471,18 +496,34 @@ def create_app(database_url: str | None = None, scan_spool_dir: str | Path | Non
         user = db.scalar(select(User).where(User.email == email))
         password_ok = verify_password(credentials.password, user.password_hash if user else DUMMY_PASSWORD_HASH)
         if not user or not password_ok:
+            personal_org = get_personal_org(db, user) if user else None
+            _record_audit(
+                db,
+                action="auth.login.failed",
+                org_id=personal_org.id if personal_org else None,
+                actor_user_id=user.id if user else None,
+                details={"reason": "invalid_credentials"},
+            )
+            db.commit()
             raise HTTPException(401, "Email or password is incorrect.")
         # Return this successful request's IP reservation; reset only its account.
         _clear_auth_throttle(db, keys[:1])
         _return_ip_reservation(db, keys[1])
         token = new_session_token()
         csrf_token = new_session_token()
+        personal_org = get_personal_org(db, user)
         db.add(Session(
             token_hash=token_digest(token),
             user_id=user.id,
             expires_at=datetime.now(timezone.utc) + timedelta(hours=SESSION_HOURS),
             csrf_token_hash=token_digest(csrf_token),
         ))
+        _record_audit(
+            db,
+            action="auth.login.succeeded",
+            org_id=personal_org.id if personal_org else None,
+            actor_user_id=user.id,
+        )
         db.commit()
         _set_auth_cookies(response, token, csrf_token)
         return {"user": _user_data(db, user)}
@@ -490,6 +531,14 @@ def create_app(database_url: str | None = None, scan_spool_dir: str | Path | Non
     @application.post("/api/auth/logout")
     def logout(response: Response, session: Session = Depends(require_csrf),
                db: DbSession = Depends(get_db)) -> dict[str, str]:
+        user = db.get(User, session.user_id)
+        personal_org = get_personal_org(db, user) if user else None
+        _record_audit(
+            db,
+            action="auth.logout",
+            org_id=personal_org.id if personal_org else None,
+            actor_user_id=session.user_id,
+        )
         db.delete(session)
         db.commit()
         _clear_auth_cookies(response)
@@ -535,6 +584,14 @@ def create_app(database_url: str | None = None, scan_spool_dir: str | Path | Non
         db.add(org)
         db.flush()
         db.add(Membership(org_id=org.id, user_id=user.id, role="owner"))
+        _record_audit(
+            db,
+            action="org.created",
+            org_id=org.id,
+            actor_user_id=user.id,
+            target_type="organisation",
+            target_id=org.id,
+        )
         db.commit()
         db.refresh(org)
         return {
@@ -602,6 +659,15 @@ def create_app(database_url: str | None = None, scan_spool_dir: str | Path | Non
             raise HTTPException(409, "User is already a member of this organisation.")
         membership = Membership(org_id=org.id, user_id=target_user.id, role=payload.role)
         db.add(membership)
+        _record_audit(
+            db,
+            action="org.member.added",
+            org_id=org.id,
+            actor_user_id=user.id,
+            target_type="user",
+            target_id=target_user.id,
+            details={"role": payload.role},
+        )
         try:
             db.commit()
         except IntegrityError:
@@ -673,9 +739,55 @@ def create_app(database_url: str | None = None, scan_spool_dir: str | Path | Non
             if (owner_count or 0) <= 1:
                 db.rollback()
                 raise HTTPException(409, "Cannot remove the last owner of an organisation.")
+        _record_audit(
+            db,
+            action="org.member.removed",
+            org_id=org_id,
+            actor_user_id=user.id,
+            target_type="user",
+            target_id=member_user_id,
+            details={"role": target.role},
+        )
         db.delete(target)
         db.commit()
         return Response(status_code=204)
+
+    @application.get("/api/organisations/{org_id}/audit-log")
+    def list_audit_log(
+        org_id: int,
+        limit: int = 50,
+        cursor: int | None = None,
+        user: User = Depends(current_user),
+        db: DbSession = Depends(get_db),
+    ) -> dict[str, object]:
+        org, _ = require_org_permission(db, user, org_id, "audit:read")
+        page_size = max(1, min(limit, 100))
+        query = select(AuditLog).where(AuditLog.org_id == org.id)
+        # Login and logout events in a personal org are visible only to its original owner.
+        if org.personal_owner_user_id is not None and user.id != org.personal_owner_user_id:
+            query = query.where(AuditLog.action.not_in(AUTH_AUDIT_ACTIONS))
+        if cursor is not None:
+            query = query.where(AuditLog.id < cursor)
+        rows = db.scalars(query.order_by(AuditLog.id.desc()).limit(page_size + 1)).all()
+        has_more = len(rows) > page_size
+        items = rows[:page_size]
+        return {
+            "items": [
+                {
+                    "id": item.id,
+                    "org_id": item.org_id,
+                    "actor_user_id": item.actor_user_id,
+                    "action": item.action,
+                    "target_type": item.target_type,
+                    "target_id": item.target_id,
+                    "details": item.details,
+                    "created_at": item.created_at,
+                }
+                for item in items
+            ],
+            "next_cursor": items[-1].id if has_more and items else None,
+            "has_more": has_more,
+        }
 
     @application.post("/api/scans")
     async def create_scan(file: UploadFile = File(...),
@@ -740,6 +852,14 @@ def create_app(database_url: str | None = None, scan_spool_dir: str | Path | Non
                     "upload_id": upload_id,
                 },
             ))
+            _record_audit(
+                db,
+                action="scan.uploaded",
+                org_id=target_org.id,
+                actor_user_id=user.id,
+                target_type="scan",
+                target_id=record.id,
+            )
             db.commit()
         except Exception:
             try:
@@ -810,6 +930,14 @@ def create_app(database_url: str | None = None, scan_spool_dir: str | Path | Non
             .where(Outbox.scan_id == record.id, Outbox.org_id == record.org_id)
             .values(status="cancelled", processed_at=now, finished_at=now, claim_token=None, lease_expires_at=None)
         )
+        _record_audit(
+            db,
+            action="scan.deleted",
+            org_id=record.org_id,
+            actor_user_id=user.id,
+            target_type="scan",
+            target_id=record.id,
+        )
         db.delete(record)
         db.commit()
         for upload_id in upload_ids:
@@ -838,9 +966,57 @@ def create_app(database_url: str | None = None, scan_spool_dir: str | Path | Non
         finding["status"] = update.status
         finding["review_note"] = update.note.strip()
         record.findings = findings
+        _record_audit(
+            db,
+            action="scan.finding.reviewed",
+            org_id=record.org_id,
+            actor_user_id=user.id,
+            target_type="scan",
+            target_id=record.id,
+            details={"finding_rule": finding.get("rule"), "status": update.status},
+        )
         db.commit()
         db.refresh(record)
         return _scan_data(record)
+
+    @application.post("/api/scans/{scan_id}/report")
+    def download_report(
+        scan_id: int,
+        user: User = Depends(current_user),
+        _csrf: Session = Depends(require_csrf),
+        db: DbSession = Depends(get_db),
+    ) -> Response:
+        record, _ = get_authorized_scan(db, user, scan_id, "scan:read")
+        if record.status != "complete":
+            raise HTTPException(409, "Report is only available for completed scans.")
+        data = _scan_data(record)
+        _record_audit(
+            db,
+            action="scan.report.downloaded",
+            org_id=record.org_id,
+            actor_user_id=user.id,
+            target_type="scan",
+            target_id=record.id,
+        )
+        db.commit()
+        report = {
+            "scan_id": data["id"],
+            "filename": data["filename"],
+            "status": data["status"],
+            "exported_at": datetime.now(timezone.utc).isoformat(),
+            "finding_count": data["finding_count"],
+            "notice_count": data["notice_count"],
+            "findings": data["findings"],
+            "notices": data["notices"],
+            "disclaimer": (
+                "DPDP Fixer gives practical help, not legal advice. "
+                f"It does not certify compliance. {data['notice']}"
+            ),
+        }
+        return JSONResponse(
+            content=jsonable_encoder(report),
+            headers={"Content-Disposition": f'attachment; filename="dpdp-scan-{record.id}-report.json"'},
+        )
 
     return application
 

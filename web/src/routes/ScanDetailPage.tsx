@@ -6,13 +6,13 @@ import { ConfirmDeleteDialog } from "../components/ConfirmDeleteDialog";
 import {
   ApiError,
   deleteScan,
+  downloadScanReport,
   formatApiError,
   getMe,
   getScan,
   listOrganisations,
   reviewFinding,
   type Finding,
-  type ScanDetail,
 } from "../lib/api";
 
 const ACTIVE_STATUSES = new Set(["queued", "fetching", "scanning"]);
@@ -23,23 +23,12 @@ function severityTone(severity: Finding["severity"]): string {
   return "status-info";
 }
 
-function downloadJsonReport(scan: ScanDetail): void {
-  const report = {
-    scan_id: scan.id,
-    filename: scan.filename,
-    status: scan.status,
-    exported_at: new Date().toISOString(),
-    finding_count: scan.finding_count,
-    notice_count: scan.notice_count,
-    findings: scan.findings,
-    notices: scan.notices,
-    disclaimer: `DPDP Fixer gives practical help, not legal advice. It does not certify compliance. ${scan.notice}`,
-  };
-  const blob = new Blob([JSON.stringify(report, null, 2)], { type: "application/json" });
+async function triggerReportDownload(scanId: number): Promise<void> {
+  const blob = await downloadScanReport(scanId);
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;
-  link.download = `dpdp-scan-${scan.id}-report.json`;
+  link.download = `dpdp-scan-${scanId}-report.json`;
   document.body.appendChild(link);
   link.click();
   link.remove();
@@ -153,6 +142,8 @@ export function ScanDetailPage() {
   const [filter, setFilter] = useState<"all" | Finding["status"]>("all");
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [reportError, setReportError] = useState<string | null>(null);
+  const [downloading, setDownloading] = useState(false);
 
   const meQuery = useQuery({ queryKey: ["me"], queryFn: getMe, retry: false });
 
@@ -236,9 +227,20 @@ export function ScanDetailPage() {
               <button
                 type="button"
                 className="button button-secondary min-h-[38px] px-3 py-1 text-sm"
-                onClick={() => downloadJsonReport(scan)}
+                disabled={downloading}
+                onClick={async () => {
+                  setDownloading(true);
+                  setReportError(null);
+                  try {
+                    await triggerReportDownload(scan.id);
+                  } catch (err) {
+                    setReportError(formatApiError(err, "Could not download report."));
+                  } finally {
+                    setDownloading(false);
+                  }
+                }}
               >
-                Download report
+                {downloading ? "Downloading…" : "Download report"}
               </button>
             ) : null}
             {scan && canDelete ? (
@@ -255,6 +257,12 @@ export function ScanDetailPage() {
             ) : null}
           </div>
         </div>
+
+        {reportError ? (
+          <div className="notice notice-warning text-sm" role="alert">
+            {reportError}
+          </div>
+        ) : null}
 
         {scanQuery.isLoading ? (
           <p className="text-sm text-muted" role="status">

@@ -32,6 +32,7 @@ def utc_datetime_type():
 
 class User(Base):
     __tablename__ = "users"
+    __table_args__ = {"sqlite_autoincrement": True}
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     email: Mapped[str] = mapped_column(String(320), unique=True, index=True)
@@ -41,6 +42,7 @@ class User(Base):
 
 class Organisation(Base):
     __tablename__ = "organisations"
+    __table_args__ = {"sqlite_autoincrement": True}
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     name: Mapped[str] = mapped_column(String(200))
@@ -117,6 +119,34 @@ class Outbox(Base):
     claim_token: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     lease_expires_at: Mapped[datetime | None] = mapped_column(utc_datetime_type(), nullable=True, index=True)
     finished_at: Mapped[datetime | None] = mapped_column(utc_datetime_type(), nullable=True, index=True)
+
+
+class AuditLog(Base):
+    """Append-only audit trail. Stores plain IDs with no foreign keys so history is immutable."""
+    __tablename__ = "audit_log"
+    __table_args__ = (
+        Index("ix_audit_log_org_created", "org_id", "created_at"),
+        Index("ix_audit_log_org_id_id", "org_id", "id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    org_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    actor_user_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    action: Mapped[str] = mapped_column(String(64), index=True)
+    target_type: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    target_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    details: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(utc_datetime_type(), default=lambda: datetime.now(timezone.utc), index=True)
+
+
+def _block_audit_log_mutation(mapper, connection, target) -> None:
+    raise ValueError("audit_log is append-only and cannot be modified or deleted.")
+
+
+from sqlalchemy import event as _sa_event
+
+_sa_event.listen(AuditLog, "before_update", _block_audit_log_mutation)
+_sa_event.listen(AuditLog, "before_delete", _block_audit_log_mutation)
 
 
 def make_engine(database_url: str):

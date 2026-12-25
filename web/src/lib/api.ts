@@ -13,6 +13,23 @@ export interface Organisation {
   created_at: string;
 }
 
+export interface AuditEntry {
+  id: number;
+  org_id: number | null;
+  actor_user_id: number | null;
+  action: string;
+  target_type: string | null;
+  target_id: number | null;
+  details: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface AuditLogPage {
+  items: AuditEntry[];
+  next_cursor: number | null;
+  has_more: boolean;
+}
+
 export interface Member {
   user_id: number;
   email: string;
@@ -174,6 +191,38 @@ export function removeMember(orgId: number, memberUserId: number): Promise<void>
   return apiFetch<void>(`/api/organisations/${orgId}/members/${memberUserId}`, {
     method: "DELETE",
   });
+}
+
+export function listAuditLog(orgId: number, limit = 20, cursor?: number | null): Promise<AuditLogPage> {
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (typeof cursor === "number") {
+    params.set("cursor", String(cursor));
+  }
+  return apiFetch<AuditLogPage>(`/api/organisations/${orgId}/audit-log?${params.toString()}`);
+}
+
+export async function downloadScanReport(scanId: number): Promise<Blob> {
+  const headers = new Headers();
+  const csrf = getCsrfToken();
+  if (csrf) {
+    headers.set("X-CSRF-Token", csrf);
+  }
+  const response = await fetch(`/api/scans/${scanId}/report`, {
+    method: "POST",
+    credentials: "include",
+    headers,
+  });
+  if (!response.ok) {
+    let detail = `Request failed (${response.status}).`;
+    try {
+      const body = (await response.json()) as { detail?: unknown };
+      if (typeof body.detail === "string") detail = body.detail;
+    } catch {
+      // keep fallback message
+    }
+    throw new ApiError(response.status, detail);
+  }
+  return response.blob();
 }
 
 export function listScans(orgId?: number): Promise<ScanSummary[]> {
