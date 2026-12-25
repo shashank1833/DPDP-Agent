@@ -329,3 +329,14 @@ def test_real_container_handles_long_file_paths_without_failing(tmp_path, scanne
     findings = sandbox.run_sandbox_scan(spool, upload_id, config=cfg)
     assert any(item["rule"] == "personal_data_field" and item["file"] == ok_long for item in findings)
     assert any(item["rule"] == "scanner_skipped_findings" for item in findings)
+
+
+def test_dead_docker_socket_raises_sandbox_unavailable(tmp_path, scanner_image, monkeypatch):
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    upload_id = _write_zip(spool, [("src/app.py", b"email = value\n", None)])
+    dead_socket = tmp_path / "nonexistent-docker.sock"
+    monkeypatch.setenv("DOCKER_HOST", f"unix://{dead_socket}")
+    cfg = sandbox.SandboxConfig(image=scanner_image, timeout_seconds=10)
+    with pytest.raises(sandbox.SandboxUnavailableError):
+        sandbox.run_sandbox_scan(spool, upload_id, config=cfg)

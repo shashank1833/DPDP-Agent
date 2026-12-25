@@ -517,3 +517,92 @@ def test_validate_upload_path_rejects_bad_id_and_symlink(tmp_path):
         pytest.skip("symlinks unavailable on this filesystem")
     with pytest.raises(sandbox.PermanentScanError):
         sandbox._validate_upload_path(spool, "d" * 32)
+
+
+class _FakeProcess:
+    def __init__(self, returncode: int, stdout: bytes = b"", stderr: bytes = b"") -> None:
+        self.returncode = returncode
+        self.stdout = io.BytesIO(stdout)
+        self.stderr = io.BytesIO(stderr)
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout=None):
+        return self.returncode
+
+    def kill(self):
+        pass
+
+
+def test_docker_cli_exit_code_1_with_dead_daemon_is_unavailable(worker_env, monkeypatch):
+    factory, spool, user_id = worker_env
+    scan_id, event_id, upload_path = queue_scan(factory, spool, user_id)
+
+    def fake_run(cmd, **kwargs):
+        assert cmd[1:3] == ["image", "inspect"]
+        return type("Result", (), {"returncode": 1, "stderr": b"error"})()
+
+    def fake_popen(cmd, **kwargs):
+        return _FakeProcess(returncode=1, stderr=b"error")
+
+    monkeypatch.setattr(sandbox.subprocess, "run", fake_run)
+    monkeypatch.setattr(sandbox.subprocess, "Popen", fake_popen)
+
+    assert worker.process_one(factory, spool) is True
+    assert event_for(factory, event_id).status == "pending"
+    assert event_for(factory, event_id).attempts == 0
+    assert scan_for(factory, scan_id).status == "queued"
+    assert upload_path.exists()
+
+
+def test_daemon_stopping_mid_scan_keeps_scan_queued_without_using_attempt(worker_env, monkeypatch, caplog):
+    factory, spool, user_id = worker_env
+    scan_id, event_id, upload_path = queue_scan(factory, spool, user_id)
+    inspect_calls = []
+
+    def fake_run(cmd, **kwargs):
+        if cmd[1:3] == ["image", "inspect"]:
+            inspect_calls.append(1)
+            # First check (before scan) succeeds; second check (after failure) fails.
+            code = 0 if len(inspect_calls) == 1 else 1
+            return type("Result", (), {"returncode": code, "stderr": b"generic error"})()
+        return type("Result", (), {"returncode": 0, "stderr": b""})()
+
+    def fake_popen(cmd, **kwargs):
+        return _FakeProcess(returncode=1, stderr=b"generic error")
+
+    monkeypatch.setattr(sandbox.subprocess, "run", fake_run)
+    monkeypatch.setattr(sandbox.subprocess, "Popen", fake_popen)
+
+    with caplog.at_level(logging.WARNING, logger="app.worker"):
+        assert worker.process_one(factory, spool) is True
+    assert len(inspect_calls) == 2
+    assert event_for(factory, event_id).status == "pending"
+    assert event_for(factory, event_id).attempts == 0
+    assert scan_for(factory, scan_id).status == "queued"
+    assert upload_path.exists()
+    assert "sandbox unavailable" in caplog.text.lower()
+
+
+def test_unexpected_exit_with_healthy_daemon_still_uses_attempt_limit(worker_env, monkeypatch):
+    factory, spool, user_id = worker_env
+    scan_id, event_id, _ = queue_scan(factory, spool, user_id)
+    inspect_calls = []
+
+    def fake_run(cmd, **kwargs):
+        if cmd[1:3] == ["image", "inspect"]:
+            inspect_calls.append(1)
+        return type("Result", (), {"returncode": 0, "stderr": b""})()
+
+    def fake_popen(cmd, **kwargs):
+        return _FakeProcess(returncode=1, stderr=b"scanner crashed")
+
+    monkeypatch.setattr(sandbox.subprocess, "run", fake_run)
+    monkeypatch.setattr(sandbox.subprocess, "Popen", fake_popen)
+
+    assert worker.process_one(factory, spool) is True
+    assert len(inspect_calls) == 2
+    assert event_for(factory, event_id).status == "pending"
+    assert event_for(factory, event_id).attempts == 1
+    assert scan_for(factory, scan_id).status == "queued"

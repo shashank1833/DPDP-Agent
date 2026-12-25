@@ -304,6 +304,24 @@ def _run_container_raw(
     return process.returncode, b"".join(stdout_buf), b"".join(stderr_buf)
 
 
+def _ensure_sandbox_available(config: SandboxConfig) -> None:
+    """Confirm the Docker daemon responds and the scanner image exists locally."""
+    try:
+        result = subprocess.run(
+            [config.docker_bin, "image", "inspect", config.image],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            timeout=10,
+            check=False,
+        )
+    except (FileNotFoundError, PermissionError, OSError, subprocess.TimeoutExpired) as exc:
+        raise SandboxUnavailableError("Docker sandbox is unavailable.") from exc
+    if result.returncode != 0:
+        detail = _extract_error_message(result.stderr or b"", "Docker daemon or scanner image is unavailable.")
+        raise SandboxUnavailableError(f"Docker sandbox unavailable: {detail}")
+
+
 def run_sandbox_scan(
     spool_dir: Path,
     upload_id: str,
@@ -314,6 +332,7 @@ def run_sandbox_scan(
     """Run one ZIP scan inside a fresh locked-down Docker container. Never falls back to host."""
     cfg = config or load_sandbox_config()
     resolved_zip = _validate_upload_path(spool_dir, upload_id)
+    _ensure_sandbox_available(cfg)
     container_name = f"dpdp-scan-{uuid.uuid4().hex}"
     command = _build_docker_run_command(cfg, container_name, resolved_zip)
 
@@ -327,6 +346,9 @@ def run_sandbox_scan(
     if returncode in (125, 126, 127):
         detail = _extract_error_message(raw_stderr, "Docker sandbox could not be started.")
         raise SandboxUnavailableError(f"Docker sandbox unavailable: {detail}")
+    # Re-check daemon and image after any unexpected non-zero exit (including code 1),
+    # rather than relying on exit codes or stderr wording alone.
+    _ensure_sandbox_available(cfg)
     if returncode == 137:
         raise SandboxExecutionError("Sandbox scan was killed after exceeding resource limits.")
     detail = _extract_error_message(raw_stderr, f"Sandbox exited with status {returncode}.")
