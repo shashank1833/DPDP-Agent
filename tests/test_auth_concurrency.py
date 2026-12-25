@@ -26,6 +26,9 @@ def auth_client(request, tmp_path):
             pytest.skip("DPDP_TEST_MYSQL_URL is not configured")
         url = mysql_url
         spool = tmp_path / "mysql_scan_jobs"
+    from tests.conftest import migrate_database
+
+    migrate_database(url)
     app = create_app(url, spool)
     with TestClient(app) as client:
         yield client

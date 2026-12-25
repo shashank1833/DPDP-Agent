@@ -283,7 +283,11 @@ def test_upload_under_umask_077_is_readable_by_real_container(tmp_path, scanner_
 
     old_umask = os.umask(0o077)
     try:
-        app = create_app(f"sqlite:///{db_path}", scan_spool_dir=spool)
+        from tests.conftest import migrate_database
+
+        url = f"sqlite:///{db_path}"
+        migrate_database(url)
+        app = create_app(url, scan_spool_dir=spool)
         with TestClient(app, base_url="https://testserver") as client:
             reg = client.post(
                 "/api/auth/register",

@@ -186,34 +186,97 @@ test("full auth, upload, waiting state, notice, review, XSS safety, a11y, and 36
   expect(report.disclaimer).toMatch(/not legal advice/i);
   expect(report.disclaimer).toMatch(/does not certify compliance/i);
 
-  // Verify accessible delete confirmation dialog: Escape and Cancel keep the scan.
-  await page.getByRole("button", { name: "Delete scan" }).click();
+  // Verify accessible delete confirmation dialog: Escape and Cancel keep the scan and return focus.
+  const detailDeleteBtn = page.getByRole("button", { name: "Delete scan" });
+  await detailDeleteBtn.click();
   const detailDialog = page.getByRole("dialog", { name: new RegExp(xssName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")) });
   await expect(detailDialog).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(detailDialog).toBeHidden();
+  await expect(detailDeleteBtn).toBeFocused();
   await expect(page.getByRole("heading", { level: 1 })).toHaveText(xssName);
 
-  await page.getByRole("button", { name: "Delete scan" }).click();
+  await detailDeleteBtn.click();
   await expect(detailDialog).toBeVisible();
   await detailDialog.getByRole("button", { name: "Cancel" }).click();
   await expect(detailDialog).toBeHidden();
+  await expect(detailDeleteBtn).toBeFocused();
   await expect(page.getByRole("heading", { level: 1 })).toHaveText(xssName);
 
-  // Go back to scan list and test cancel + confirm delete from the list page.
+  // Go back to scan list and test cancel + focus return + confirm delete + focus to heading.
   await page.getByRole("link", { name: /Back to scans/i }).click();
   await expect(page).toHaveURL(/\/scans$/);
-  await page.getByRole("button", { name: "Delete scan waiting-repo.zip" }).click();
+  const listDeleteBtn = page.getByRole("button", { name: "Delete scan waiting-repo.zip" });
+  await listDeleteBtn.click();
   const listDialog = page.getByRole("dialog", { name: /waiting-repo\.zip/ });
   await expect(listDialog).toBeVisible();
   await listDialog.getByRole("button", { name: "Cancel" }).click();
   await expect(listDialog).toBeHidden();
+  await expect(listDeleteBtn).toBeFocused();
   await expect(page.getByRole("link", { name: "waiting-repo.zip" })).toBeVisible();
 
-  await page.getByRole("button", { name: "Delete scan waiting-repo.zip" }).click();
+  await listDeleteBtn.click();
   await expect(listDialog).toBeVisible();
   await listDialog.getByRole("button", { name: "Delete scan" }).click();
   await expect(page.getByRole("link", { name: "waiting-repo.zip" })).toBeHidden();
+  await expect(page.getByRole("heading", { level: 1, name: "Source scans" })).toBeFocused();
+});
+
+test("shared organisation selector lets reviewer find and review scans without upload/delete", async ({ browser }) => {
+  const ctxOwner = await browser.newContext();
+  const pageOwner = await ctxOwner.newPage();
+  await pageOwner.goto("/register");
+  await pageOwner.getByLabel("Email address").fill("org-e2e-owner@example.test");
+  await pageOwner.getByLabel("Password").fill(PASSWORD);
+  await pageOwner.getByRole("button", { name: "Create account" }).click();
+  await expect(pageOwner).toHaveURL(/\/scans$/);
+
+  const ctxRev = await browser.newContext();
+  const pageRev = await ctxRev.newPage();
+  await pageRev.goto("/register");
+  await pageRev.getByLabel("Email address").fill("org-e2e-reviewer@example.test");
+  await pageRev.getByLabel("Password").fill(PASSWORD);
+  await pageRev.getByRole("button", { name: "Create account" }).click();
+  await expect(pageRev).toHaveURL(/\/scans$/);
+
+  // Owner creates a shared organisation and adds the reviewer.
+  await pageOwner.getByRole("link", { name: "Organisations" }).click();
+  await pageOwner.getByLabel("New organisation name").fill("Shared Review Team");
+  await pageOwner.getByRole("button", { name: "Create organisation" }).click();
+  await expect(pageOwner.getByLabel("Selected organisation")).toContainText("Shared Review Team");
+  await pageOwner.getByLabel("Member email").fill("org-e2e-reviewer@example.test");
+  await pageOwner.getByLabel("Role").selectOption("reviewer");
+  await pageOwner.getByRole("button", { name: "Add member" }).click();
+  await expect(pageOwner.getByText("org-e2e-reviewer@example.test")).toBeVisible();
+
+  await pageOwner.getByRole("link", { name: "View scans" }).click();
+  await pageOwner.getByLabel("Source code ZIP archive").setInputFiles({
+    name: "team-scan.zip",
+    mimeType: "application/zip",
+    buffer: makeZip({ "src/team.py": "email = value\n" }),
+  });
+  await pageOwner.getByRole("button", { name: "Upload ZIP" }).click();
+  await expect(pageOwner.getByRole("link", { name: "team-scan.zip" })).toBeVisible({ timeout: 10_000 });
+  await expect(pageOwner.getByText("complete").first()).toBeVisible({ timeout: 10_000 });
+
+  // Reviewer explicitly defaults to personal org, then selects the shared org.
+  await pageRev.reload();
+  await expect(pageRev.getByText("No scans yet.")).toBeVisible();
+  const orgSelect = pageRev.getByLabel("Organisation");
+  const sharedValue = await orgSelect.locator("option", { hasText: "Shared Review Team" }).getAttribute("value");
+  await orgSelect.selectOption(sharedValue!);
+  await expect(pageRev.getByRole("link", { name: "team-scan.zip" })).toBeVisible({ timeout: 10_000 });
+  await expect(pageRev.getByRole("button", { name: "Upload ZIP" })).toHaveCount(0);
+  await expect(pageRev.getByRole("button", { name: /Delete scan/ })).toHaveCount(0);
+
+  await pageRev.getByRole("link", { name: "team-scan.zip" }).click();
+  await expect(pageRev.getByRole("button", { name: "Delete scan" })).toHaveCount(0);
+  await pageRev.getByLabel("Review status").selectOption("confirmed");
+  await pageRev.getByRole("button", { name: "Save decision" }).click();
+  await expect(pageRev.getByText("Decision saved.")).toBeVisible();
+
+  await ctxOwner.close();
+  await ctxRev.close();
 });
 
 test("second user cannot list, view, review, or delete another user's scan", async ({ browser }) => {

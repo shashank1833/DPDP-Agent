@@ -2,10 +2,27 @@ export interface User {
   id: number;
   email: string;
   created_at: string;
+  personal_org_id: number | null;
+}
+
+export interface Organisation {
+  id: number;
+  name: string;
+  role: "owner" | "reviewer";
+  is_personal: boolean;
+  created_at: string;
+}
+
+export interface Member {
+  user_id: number;
+  email: string;
+  role: "owner" | "reviewer";
+  created_at: string;
 }
 
 export interface ScanSummary {
   id: number;
+  org_id: number;
   filename: string;
   created_at: string;
   status: string;
@@ -128,17 +145,51 @@ export function logoutAccount(): Promise<{ status: string }> {
   return apiFetch<{ status: string }>("/api/auth/logout", { method: "POST" });
 }
 
-export function listScans(): Promise<ScanSummary[]> {
-  return apiFetch<ScanSummary[]>("/api/scans");
+export function listOrganisations(): Promise<Organisation[]> {
+  return apiFetch<Organisation[]>("/api/organisations");
+}
+
+export function createOrganisation(name: string): Promise<Organisation> {
+  return apiFetch<Organisation>("/api/organisations", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name }),
+  });
+}
+
+export function listMembers(orgId: number): Promise<Member[]> {
+  return apiFetch<Member[]>(`/api/organisations/${orgId}/members`);
+}
+
+export function addMember(orgId: number, email: string, role: "owner" | "reviewer"): Promise<Member> {
+  return apiFetch<Member>(`/api/organisations/${orgId}/members`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email, role }),
+  });
+}
+
+export function removeMember(orgId: number, memberUserId: number): Promise<void> {
+  return apiFetch<void>(`/api/organisations/${orgId}/members/${memberUserId}`, {
+    method: "DELETE",
+  });
+}
+
+export function listScans(orgId?: number): Promise<ScanSummary[]> {
+  const query = typeof orgId === "number" ? `?org_id=${orgId}` : "";
+  return apiFetch<ScanSummary[]>(`/api/scans${query}`);
 }
 
 export function getScan(scanId: number): Promise<ScanDetail> {
   return apiFetch<ScanDetail>(`/api/scans/${scanId}`);
 }
 
-export function uploadScanZip(file: File): Promise<ScanDetail> {
+export function uploadScanZip(file: File, orgId?: number): Promise<ScanDetail> {
   const form = new FormData();
   form.append("file", file);
+  if (typeof orgId === "number") {
+    form.append("org_id", String(orgId));
+  }
   return apiFetch<ScanDetail>("/api/scans", {
     method: "POST",
     body: form,

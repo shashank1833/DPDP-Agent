@@ -33,10 +33,6 @@ export function ConfirmDeleteDialog({
     }
   }, [open]);
 
-  if (!open) {
-    return null;
-  }
-
   return (
     <dialog
       ref={dialogRef}

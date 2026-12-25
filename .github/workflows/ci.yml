@@ -41,7 +41,7 @@ jobs:
           python-version: "3.12"
           cache: pip
       - run: python -m pip install -r requirements.txt -r requirements-dev.txt
-      - run: python -m pytest -q tests/test_mysql_workers.py tests/test_auth_concurrency.py
+      - run: python -m pytest -q tests/test_mysql_workers.py tests/test_auth_concurrency.py tests/test_migrations.py
 
   sandbox:
     runs-on: ubuntu-latest

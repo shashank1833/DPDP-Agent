@@ -94,7 +94,11 @@ def main() -> None:
     temp_dir = tempfile.TemporaryDirectory(prefix="dpdp-e2e-")
     db_path = Path(temp_dir.name) / "e2e.db"
     spool_dir = Path(temp_dir.name) / "spool"
-    app = create_app(f"sqlite:///{db_path}", scan_spool_dir=spool_dir)
+    db_url = f"sqlite:///{db_path}"
+    from tests.conftest import migrate_database
+
+    migrate_database(db_url)
+    app = create_app(db_url, scan_spool_dir=spool_dir)
 
     stop_event = threading.Event()
     worker_thread = threading.Thread(target=_run_e2e_worker, args=(app, spool_dir, stop_event), daemon=True)

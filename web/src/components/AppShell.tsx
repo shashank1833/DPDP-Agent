@@ -38,6 +38,9 @@ export function AppShell({ user, children }: AppShellProps) {
                 <Link className="focus-ring font-medium text-ink underline-offset-4 hover:underline" to="/scans">
                   Scans
                 </Link>
+                <Link className="focus-ring font-medium text-ink underline-offset-4 hover:underline" to="/orgs">
+                  Organisations
+                </Link>
                 <span className="max-w-[180px] truncate text-muted" title={user.email}>
                   {user.email}
                 </span>

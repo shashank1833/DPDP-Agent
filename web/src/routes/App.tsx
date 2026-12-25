@@ -4,6 +4,7 @@ import { AppShell } from "../components/AppShell";
 import { getMe } from "../lib/api";
 import { StyleguidePage } from "../styleguide/StyleguidePage";
 import { LoginPage, RegisterPage } from "./AuthPages";
+import { OrgsPage } from "./OrgsPage";
 import { ScanDetailPage } from "./ScanDetailPage";
 import { ScansPage } from "./ScansPage";
 
@@ -12,6 +13,7 @@ export function App() {
     <Routes>
       <Route path="/login" element={<LoginPage />} />
       <Route path="/register" element={<RegisterPage />} />
+      <Route path="/orgs" element={<OrgsPage />} />
       <Route path="/scans" element={<ScansPage />} />
       <Route path="/scans/:id" element={<ScanDetailPage />} />
       <Route path="/styleguide" element={<StyleguidePage />} />

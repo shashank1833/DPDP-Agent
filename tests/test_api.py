@@ -11,14 +11,16 @@ from sqlalchemy.engine import URL
 from sqlalchemy.orm import Session as DbSession
 
 from app.main import create_app
+from tests.conftest import migrate_database
 
 PASSWORD = "a-very-long-test-password"
 
 
 @pytest.fixture
 def client(tmp_path):
-    app = create_app(URL.create("sqlite", database=str(tmp_path / "test.db")).render_as_string(hide_password=False),
-                     scan_spool_dir=tmp_path / "scan_jobs")
+    url = URL.create("sqlite", database=str(tmp_path / "test.db")).render_as_string(hide_password=False)
+    migrate_database(url)
+    app = create_app(url, scan_spool_dir=tmp_path / "scan_jobs")
     with TestClient(app, base_url="https://testserver") as test_client:
         yield test_client
 
@@ -438,12 +440,16 @@ def test_existing_sqlite_scan_table_is_upgraded_to_never_reuse_ids(tmp_path):
         )
     engine.dispose()
 
+    migrate_database(f"sqlite:///{database_path}")
     app = create_app(f"sqlite:///{database_path}", scan_spool_dir=tmp_path / "spool")
     with TestClient(app):
         with app.state.session_factory() as db:
+            from app.db import Organisation
+
+            org = db.scalar(select(Organisation).where(Organisation.personal_owner_user_id == 1))
             db.delete(db.get(Scan, 41))
             db.commit()
-            next_scan = Scan(user_id=1, filename="new.zip", status="queued", findings=[])
+            next_scan = Scan(user_id=1, org_id=org.id, filename="new.zip", status="queued", findings=[])
             db.add(next_scan)
             db.commit()
             assert next_scan.id > 41
@@ -496,6 +502,7 @@ def test_upgrade_backfills_legacy_queued_scan_payload_user_and_completes(tmp_pat
     engine.dispose()
 
     monkeypatch.setattr(worker, "run_sandbox_scan", _stub_sandbox_scan)
+    migrate_database(f"sqlite:///{database_path}")
     app = create_app(f"sqlite:///{database_path}", scan_spool_dir=spool)
     with TestClient(app):
         assert process_one(app.state.session_factory, spool) is True

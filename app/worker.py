@@ -15,7 +15,7 @@ from pathlib import Path
 from sqlalchemy import and_, case, or_, select, update
 from sqlalchemy.orm import sessionmaker
 
-from .db import Outbox, Scan, make_engine, make_session_factory
+from .db import Outbox, Scan, make_engine, make_session_factory, verify_schema_at_head
 from .sandbox import (
     PermanentScanError,
     SandboxAbortedError,
@@ -438,6 +438,7 @@ def main() -> None:
     database_url = os.getenv("DPDP_DATABASE_URL", "sqlite:///./data/dpdp_agent.db")
     spool_dir = Path(os.getenv("DPDP_SCAN_SPOOL", "./data/scan_jobs")).resolve()
     engine = make_engine(database_url)
+    verify_schema_at_head(engine)
     factory = make_session_factory(engine)
     sandbox_config = load_sandbox_config()
     try:

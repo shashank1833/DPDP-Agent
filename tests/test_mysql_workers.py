@@ -12,7 +12,8 @@ from pathlib import Path
 import pytest
 from sqlalchemy import select
 
-from app.db import Base, Outbox, Scan, User, make_engine, make_session_factory
+from app.db import Base, Membership, Organisation, Outbox, Scan, User, make_engine, make_session_factory
+from tests.conftest import migrate_database
 
 MYSQL_URL = os.getenv("DPDP_TEST_MYSQL_URL")
 pytestmark = pytest.mark.skipif(not MYSQL_URL, reason="DPDP_TEST_MYSQL_URL is only set by the MySQL CI job")
@@ -27,8 +28,8 @@ def _zip_bytes() -> bytes:
 
 
 def test_two_real_workers_contend_for_50_events_and_renew_microsecond_leases(tmp_path):
+    migrate_database(MYSQL_URL)
     engine = make_engine(MYSQL_URL)
-    Base.metadata.create_all(engine)
     factory = make_session_factory(engine)
     spool = tmp_path / "spool"
     spool.mkdir()
@@ -37,6 +38,10 @@ def test_two_real_workers_contend_for_50_events_and_renew_microsecond_leases(tmp
         user = User(email=f"mysql-{prefix}@example.test", password_hash="test")
         db.add(user)
         db.flush()
+        org = Organisation(name=f"Personal {prefix}", personal_owner_user_id=user.id)
+        db.add(org)
+        db.flush()
+        db.add(Membership(org_id=org.id, user_id=user.id, role="owner"))
         scan_ids = []
         event_ids = []
         upload_ids = []
@@ -44,15 +49,16 @@ def test_two_real_workers_contend_for_50_events_and_renew_microsecond_leases(tmp
             upload_id = uuid.uuid4().hex
             upload_ids.append(upload_id)
             (spool / f"{upload_id}.zip").write_bytes(_zip_bytes())
-            scan = Scan(user_id=user.id, filename=f"{upload_id}.zip", status="queued", findings=[])
+            scan = Scan(user_id=user.id, org_id=org.id, filename=f"{upload_id}.zip", status="queued", findings=[])
             db.add(scan)
             db.flush()
             event = Outbox(
                 event_type="scan.requested",
                 scan_id=scan.id,
                 user_id=user.id,
+                org_id=org.id,
                 upload_id=upload_id,
-                payload={"scan_id": scan.id, "user_id": user.id, "upload_id": upload_id},
+                payload={"scan_id": scan.id, "user_id": user.id, "org_id": org.id, "upload_id": upload_id},
             )
             db.add(event)
             db.flush()
@@ -143,8 +149,8 @@ def test_two_real_workers_contend_for_50_events_and_renew_microsecond_leases(tmp
 
 
 def _run_single_long_scan(tmp_path, *, disable_first_heartbeat: bool):
+    migrate_database(MYSQL_URL)
     engine = make_engine(MYSQL_URL)
-    Base.metadata.create_all(engine)
     factory = make_session_factory(engine)
     spool = tmp_path / "spool"
     spool.mkdir()
@@ -154,15 +160,20 @@ def _run_single_long_scan(tmp_path, *, disable_first_heartbeat: bool):
         user = User(email=f"mysql-long-{uuid.uuid4().hex}@example.test", password_hash="test")
         db.add(user)
         db.flush()
-        scan = Scan(user_id=user.id, filename=f"{upload_id}.zip", status="queued", findings=[])
+        org = Organisation(name="Personal long scan", personal_owner_user_id=user.id)
+        db.add(org)
+        db.flush()
+        db.add(Membership(org_id=org.id, user_id=user.id, role="owner"))
+        scan = Scan(user_id=user.id, org_id=org.id, filename=f"{upload_id}.zip", status="queued", findings=[])
         db.add(scan)
         db.flush()
         event = Outbox(
             event_type="scan.requested",
             scan_id=scan.id,
             user_id=user.id,
+            org_id=org.id,
             upload_id=upload_id,
-            payload={"scan_id": scan.id, "user_id": user.id, "upload_id": upload_id},
+            payload={"scan_id": scan.id, "user_id": user.id, "org_id": org.id, "upload_id": upload_id},
         )
         db.add(event)
         db.commit()

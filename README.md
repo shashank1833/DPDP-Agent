@@ -12,9 +12,14 @@ In PowerShell, from this folder, start the API:
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
+# Back up any existing database before migrating (MySQL DDL commits implicitly and
+# a failed migration can leave the schema partially applied).
+alembic upgrade head
 $env:DPDP_COOKIE_SECURE = "false"  # localhost HTTP development only; leave true behind HTTPS
 uvicorn app.main:app --host 127.0.0.1 --port 8001 --no-proxy-headers
 ```
+
+The API and worker **do not** run migrations automatically at startup and will refuse to start if the database schema is not at the current Alembic head revision. Always back up the database first, then run `alembic upgrade head` explicitly.
 
 In a second PowerShell window, build the scanner sandbox image and start the scan worker:
 

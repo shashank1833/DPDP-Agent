@@ -16,11 +16,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Literal
 
-from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, Response, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, Response, UploadFile
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import case, delete, select, update
+from sqlalchemy import case, delete, func, select, update
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError, OperationalError
@@ -28,16 +28,22 @@ from sqlalchemy.orm import Session as DbSession
 
 from .db import (
     AuthThrottle,
-    Base,
+    Membership,
+    Organisation,
     Outbox,
     Scan,
     Session,
     User,
     make_engine,
     make_session_factory,
-    upgrade_outbox_schema,
-    upgrade_scan_ids,
-    upgrade_session_schema,
+    verify_schema_at_head,
+)
+from .policy import (
+    get_authorized_scan,
+    get_personal_org,
+    require_org_permission,
+    resolve_target_org,
+    scoped_scans_query,
 )
 from .scanner import scan_directory
 from .security import hash_password, new_session_token, token_digest, verify_password
@@ -62,9 +68,18 @@ class Credentials(BaseModel):
 
 
 class ReviewUpdate(BaseModel):
-    finding_id: str = Field(min_length=1, max_length=500)
+    finding_id: str = Field(min_length=1, max_length=1200)
     status: Literal["needs_review", "confirmed", "not_applicable"]
     note: str = Field(default="", max_length=1000)
+
+
+class OrganisationCreate(BaseModel):
+    name: str = Field(min_length=2, max_length=200)
+
+
+class MemberAdd(BaseModel):
+    email: str = Field(min_length=3, max_length=320)
+    role: Literal["owner", "reviewer"]
 
 
 def get_db() -> DbSession:
@@ -148,8 +163,14 @@ def _as_utc(value: datetime) -> datetime:
     return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
 
 
-def _user_data(user: User) -> dict[str, object]:
-    return {"id": user.id, "email": user.email, "created_at": user.created_at}
+def _user_data(db: DbSession, user: User) -> dict[str, object]:
+    personal_org = get_personal_org(db, user)
+    return {
+        "id": user.id,
+        "email": user.email,
+        "created_at": user.created_at,
+        "personal_org_id": personal_org.id if personal_org else None,
+    }
 
 
 def _throttle_keys(action: str, email: str, client_ip: str) -> list[str]:
@@ -324,6 +345,7 @@ def _scan_data(scan: Scan) -> dict[str, object]:
     scanner_waiting = bool(scan.status == "queued" and scan.error)
     return {
         "id": scan.id,
+        "org_id": scan.org_id,
         "filename": scan.filename,
         "created_at": scan.created_at,
         "status": scan.status,
@@ -348,10 +370,8 @@ def create_app(database_url: str | None = None, scan_spool_dir: str | Path | Non
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):
-        Base.metadata.create_all(engine)
-        upgrade_scan_ids(engine)
-        upgrade_session_schema(engine)
-        upgrade_outbox_schema(engine)
+        # Refuse to start on an unmigrated or outdated schema; operators run `alembic upgrade head`.
+        verify_schema_at_head(engine)
         spool_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(spool_dir, 0o700)
         application.state.scan_spool_dir = spool_dir
@@ -416,6 +436,13 @@ def create_app(database_url: str | None = None, scan_spool_dir: str | Path | Non
         db.add(user)
         try:
             db.flush()
+            personal_org = Organisation(
+                name=f"Personal workspace ({email})"[:200],
+                personal_owner_user_id=user.id,
+            )
+            db.add(personal_org)
+            db.flush()
+            db.add(Membership(org_id=personal_org.id, user_id=user.id, role="owner"))
             token = new_session_token()
             csrf_token = new_session_token()
             db.add(Session(
@@ -430,7 +457,7 @@ def create_app(database_url: str | None = None, scan_spool_dir: str | Path | Non
             raise HTTPException(409, "An account already exists for that email.")
         db.refresh(user)
         _set_auth_cookies(response, token, csrf_token)
-        return {"user": _user_data(user)}
+        return {"user": _user_data(db, user)}
 
     @application.post("/api/auth/login")
     def login(credentials: Credentials, request: Request, response: Response,
@@ -458,7 +485,7 @@ def create_app(database_url: str | None = None, scan_spool_dir: str | Path | Non
         ))
         db.commit()
         _set_auth_cookies(response, token, csrf_token)
-        return {"user": _user_data(user)}
+        return {"user": _user_data(db, user)}
 
     @application.post("/api/auth/logout")
     def logout(response: Response, session: Session = Depends(require_csrf),
@@ -469,13 +496,189 @@ def create_app(database_url: str | None = None, scan_spool_dir: str | Path | Non
         return {"status": "signed out"}
 
     @application.get("/api/auth/me")
-    def me(user: User = Depends(current_user)) -> dict[str, object]:
-        return _user_data(user)
+    def me(user: User = Depends(current_user), db: DbSession = Depends(get_db)) -> dict[str, object]:
+        return _user_data(db, user)
+
+    @application.get("/api/organisations")
+    def list_organisations(
+        user: User = Depends(current_user),
+        db: DbSession = Depends(get_db),
+    ) -> list[dict[str, object]]:
+        rows = db.execute(
+            select(Organisation, Membership.role)
+            .join(Membership, Membership.org_id == Organisation.id)
+            .where(Membership.user_id == user.id)
+            .order_by(Organisation.id)
+        ).all()
+        return [
+            {
+                "id": org.id,
+                "name": org.name,
+                "role": role,
+                "is_personal": org.personal_owner_user_id == user.id,
+                "created_at": org.created_at,
+            }
+            for org, role in rows
+        ]
+
+    @application.post("/api/organisations", status_code=201)
+    def create_organisation(
+        payload: OrganisationCreate,
+        user: User = Depends(current_user),
+        _csrf: Session = Depends(require_csrf),
+        db: DbSession = Depends(get_db),
+    ) -> dict[str, object]:
+        name = payload.name.strip()
+        if len(name) < 2:
+            raise HTTPException(422, "Organisation name must be at least 2 characters.")
+        org = Organisation(name=name, personal_owner_user_id=None)
+        db.add(org)
+        db.flush()
+        db.add(Membership(org_id=org.id, user_id=user.id, role="owner"))
+        db.commit()
+        db.refresh(org)
+        return {
+            "id": org.id,
+            "name": org.name,
+            "role": "owner",
+            "is_personal": False,
+            "created_at": org.created_at,
+        }
+
+    @application.get("/api/organisations/{org_id}/members")
+    def list_members(
+        org_id: int,
+        user: User = Depends(current_user),
+        db: DbSession = Depends(get_db),
+    ) -> list[dict[str, object]]:
+        require_org_permission(db, user, org_id, "member:read")
+        rows = db.execute(
+            select(Membership, User.email)
+            .join(User, User.id == Membership.user_id)
+            .where(Membership.org_id == org_id)
+            .order_by(Membership.id)
+        ).all()
+        return [
+            {
+                "user_id": membership.user_id,
+                "email": email,
+                "role": membership.role,
+                "created_at": membership.created_at,
+            }
+            for membership, email in rows
+        ]
+
+    @application.post("/api/organisations/{org_id}/members", status_code=201)
+    def add_member(
+        org_id: int,
+        payload: MemberAdd,
+        request: Request,
+        user: User = Depends(current_user),
+        _csrf: Session = Depends(require_csrf),
+        db: DbSession = Depends(get_db),
+    ) -> dict[str, object]:
+        org, _ = require_org_permission(db, user, org_id, "member:manage")
+        # Rate-limit adding members by org+actor and actor IP using the persistent throttle.
+        keys = _throttle_keys("member_add", f"{org.id}:{user.id}", _client_ip(request))
+        retry_after = _reserve_auth_attempt(db, keys)
+        if retry_after is not None:
+            raise HTTPException(
+                429,
+                "Too many member additions. Try again later.",
+                headers={"Retry-After": str(retry_after)},
+            )
+        email = payload.email.strip().lower()
+        target_user = db.scalar(select(User).where(User.email == email))
+        if target_user is None:
+            raise HTTPException(404, "No account found for that email.")
+        existing = db.scalar(
+            select(Membership).where(
+                Membership.org_id == org.id,
+                Membership.user_id == target_user.id,
+            )
+        )
+        if existing is not None:
+            raise HTTPException(409, "User is already a member of this organisation.")
+        membership = Membership(org_id=org.id, user_id=target_user.id, role=payload.role)
+        db.add(membership)
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            raise HTTPException(409, "User is already a member of this organisation.")
+        db.refresh(membership)
+        return {
+            "user_id": target_user.id,
+            "email": target_user.email,
+            "role": membership.role,
+            "created_at": membership.created_at,
+        }
+
+    @application.delete("/api/organisations/{org_id}/members/{member_user_id}", status_code=204)
+    def remove_member(
+        org_id: int,
+        member_user_id: int,
+        user: User = Depends(current_user),
+        _csrf: Session = Depends(require_csrf),
+        db: DbSession = Depends(get_db),
+    ) -> Response:
+        require_org_permission(db, user, org_id, "member:manage")
+        # Serialize concurrent owner removals on the same organisation row before counting owners.
+        dialect = db.get_bind().dialect.name
+        if dialect == "sqlite":
+            # Acquires a SQLite write lock before reading the owner count.
+            db.execute(
+                update(Organisation)
+                .where(Organisation.id == org_id)
+                .values(name=Organisation.name)
+            )
+        else:
+            db.scalar(
+                select(Organisation)
+                .where(Organisation.id == org_id)
+                .with_for_update()
+            )
+        # Re-verify caller is still an owner after acquiring the org lock.
+        caller = db.scalar(
+            select(Membership).where(Membership.org_id == org_id, Membership.user_id == user.id)
+        )
+        if caller is None:
+            db.rollback()
+            raise HTTPException(404, "Organisation not found.")
+        if caller.role != "owner":
+            db.rollback()
+            raise HTTPException(403, "You do not have permission to perform this action.")
+
+        target = db.scalar(
+            select(Membership).where(
+                Membership.org_id == org_id,
+                Membership.user_id == member_user_id,
+            )
+        )
+        if target is None:
+            db.rollback()
+            raise HTTPException(404, "Member not found.")
+        if target.role == "owner":
+            owner_count = db.scalar(
+                select(func.count(Membership.id)).where(
+                    Membership.org_id == org_id,
+                    Membership.role == "owner",
+                )
+            )
+            if (owner_count or 0) <= 1:
+                db.rollback()
+                raise HTTPException(409, "Cannot remove the last owner of an organisation.")
+        db.delete(target)
+        db.commit()
+        return Response(status_code=204)
 
     @application.post("/api/scans")
-    async def create_scan(file: UploadFile = File(...), user: User = Depends(current_user),
+    async def create_scan(file: UploadFile = File(...),
+                          org_id: Annotated[int | None, Form()] = None,
+                          user: User = Depends(current_user),
                           _csrf: Session = Depends(require_csrf),
                           db: DbSession = Depends(get_db)) -> Response:
+        target_org, _ = resolve_target_org(db, user, org_id, "scan:create")
         filename = (file.filename or "").replace("\\", "/").split("/")[-1]
         if not filename or PurePosixPath(filename).suffix.lower() != ".zip":
             raise HTTPException(400, "Upload a ZIP archive of source code.")
@@ -510,15 +713,27 @@ def create_app(database_url: str | None = None, scan_spool_dir: str | Path | Non
         upload_path.write_bytes(payload)
         os.chmod(upload_path, 0o644)
         try:
-            record = Scan(user_id=user.id, filename=filename[:255], status="queued", findings=[])
+            record = Scan(
+                user_id=user.id,
+                org_id=target_org.id,
+                filename=filename[:255],
+                status="queued",
+                findings=[],
+            )
             db.add(record)
             db.flush()
             db.add(Outbox(
                 event_type="scan.requested",
                 scan_id=record.id,
                 user_id=user.id,
+                org_id=target_org.id,
                 upload_id=upload_id,
-                payload={"scan_id": record.id, "user_id": user.id, "upload_id": upload_id},
+                payload={
+                    "scan_id": record.id,
+                    "user_id": user.id,
+                    "org_id": target_org.id,
+                    "upload_id": upload_id,
+                },
             ))
             db.commit()
         except Exception:
@@ -546,14 +761,19 @@ def create_app(database_url: str | None = None, scan_spool_dir: str | Path | Non
         return JSONResponse(jsonable_encoder(_scan_data(record)), status_code=202)
 
     @application.get("/api/scans")
-    def list_scans(user: User = Depends(current_user), db: DbSession = Depends(get_db)) -> list[dict[str, object]]:
-        records = db.scalars(select(Scan).where(Scan.user_id == user.id).order_by(Scan.created_at.desc())).all()
+    def list_scans(
+        org_id: int | None = None,
+        user: User = Depends(current_user),
+        db: DbSession = Depends(get_db),
+    ) -> list[dict[str, object]]:
+        records = db.scalars(scoped_scans_query(db, user, "scan:list", org_id=org_id)).all()
         items: list[dict[str, object]] = []
         for item in records:
             findings, notices = _split_findings_and_notices(item.findings or [])
             scanner_waiting = bool(item.status == "queued" and item.error)
             items.append({
                 "id": item.id,
+                "org_id": item.org_id,
                 "filename": item.filename,
                 "created_at": item.created_at,
                 "status": item.status,
@@ -564,28 +784,25 @@ def create_app(database_url: str | None = None, scan_spool_dir: str | Path | Non
             })
         return items
 
-    def owned_scan(scan_id: int, user: User, db: DbSession) -> Scan:
-        record = db.scalar(select(Scan).where(Scan.id == scan_id, Scan.user_id == user.id))
-        if not record:
-            raise HTTPException(404, "Scan not found.")
-        return record
-
     @application.get("/api/scans/{scan_id}")
     def get_scan(scan_id: int, user: User = Depends(current_user),
                  db: DbSession = Depends(get_db)) -> dict[str, object]:
-        return _scan_data(owned_scan(scan_id, user, db))
+        record, _ = get_authorized_scan(db, user, scan_id, "scan:read")
+        return _scan_data(record)
 
     @application.delete("/api/scans/{scan_id}", status_code=204)
     def delete_scan(scan_id: int, user: User = Depends(current_user),
                     _csrf: Session = Depends(require_csrf),
                     db: DbSession = Depends(get_db)) -> Response:
-        record = owned_scan(scan_id, user, db)
+        record, _ = get_authorized_scan(db, user, scan_id, "scan:delete")
         now = datetime.now(timezone.utc)
-        events = db.scalars(select(Outbox).where(Outbox.scan_id == record.id, Outbox.user_id == user.id)).all()
+        events = db.scalars(
+            select(Outbox).where(Outbox.scan_id == record.id, Outbox.org_id == record.org_id)
+        ).all()
         upload_ids = {event.upload_id for event in events if event.upload_id}
         db.execute(
             update(Outbox)
-            .where(Outbox.scan_id == record.id, Outbox.user_id == user.id)
+            .where(Outbox.scan_id == record.id, Outbox.org_id == record.org_id)
             .values(status="cancelled", processed_at=now, finished_at=now, claim_token=None, lease_expires_at=None)
         )
         db.delete(record)
@@ -604,7 +821,7 @@ def create_app(database_url: str | None = None, scan_spool_dir: str | Path | Non
                        user: User = Depends(current_user),
                        _csrf: Session = Depends(require_csrf),
                        db: DbSession = Depends(get_db)) -> dict[str, object]:
-        record = owned_scan(scan_id, user, db)
+        record, _ = get_authorized_scan(db, user, scan_id, "scan:review")
         findings = [dict(finding) for finding in record.findings]
         finding = next(
             (item for item in findings

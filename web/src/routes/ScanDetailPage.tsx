@@ -9,6 +9,7 @@ import {
   formatApiError,
   getMe,
   getScan,
+  listOrganisations,
   reviewFinding,
   type Finding,
   type ScanDetail,
@@ -155,6 +156,12 @@ export function ScanDetailPage() {
 
   const meQuery = useQuery({ queryKey: ["me"], queryFn: getMe, retry: false });
 
+  const orgsQuery = useQuery({
+    queryKey: ["organisations"],
+    queryFn: listOrganisations,
+    enabled: Boolean(meQuery.data),
+  });
+
   const scanQuery = useQuery({
     queryKey: ["scan", scanId],
     queryFn: () => getScan(scanId),
@@ -168,13 +175,19 @@ export function ScanDetailPage() {
     },
   });
 
+  const scan = scanQuery.data;
+  const activeOrg = (orgsQuery.data || []).find((org) => org.id === scan?.org_id) || null;
+  const canDelete = activeOrg?.role === "owner";
+
   const deleteMutation = useMutation({
     mutationFn: () => deleteScan(scanId),
     onSuccess: () => {
       setConfirmDeleteOpen(false);
       setDeleteError(null);
       queryClient.invalidateQueries({ queryKey: ["scans"] });
-      navigate("/scans");
+      const target =
+        scan && scan.org_id !== meQuery.data?.personal_org_id ? `/scans?org=${scan.org_id}` : "/scans";
+      navigate(target, { state: { focusHeading: true } });
     },
     onError: (err) => {
       setDeleteError(formatApiError(err, "Could not delete scan."));
@@ -205,16 +218,17 @@ export function ScanDetailPage() {
     );
   }
 
-  const scan = scanQuery.data;
   const visibleFindings = scan
     ? scan.findings.filter((item) => filter === "all" || item.status === filter)
     : [];
+  const backHref =
+    scan && scan.org_id !== meQuery.data.personal_org_id ? `/scans?org=${scan.org_id}` : "/scans";
 
   return (
     <AppShell user={meQuery.data}>
       <div className="grid gap-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <Link className="focus-ring text-sm underline" to="/scans">
+          <Link className="focus-ring text-sm underline" to={backHref}>
             ← Back to scans
           </Link>
           <div className="flex flex-wrap gap-2">
@@ -227,7 +241,7 @@ export function ScanDetailPage() {
                 Download report
               </button>
             ) : null}
-            {scan ? (
+            {scan && canDelete ? (
               <button
                 type="button"
                 className="button button-secondary min-h-[38px] px-3 py-1 text-sm text-danger"

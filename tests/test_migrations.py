@@ -1,0 +1,285 @@
+"""Alembic migration tests covering fresh DBs, legacy schemas, AUTOINCREMENT, and head checks."""
+
+from __future__ import annotations
+
+import io
+import os
+import uuid
+import zipfile
+from datetime import datetime, timezone
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, inspect, select
+from sqlalchemy.engine import URL
+
+import app.worker as worker
+from app.db import Membership, Organisation, Outbox, Scan, User, make_engine, make_session_factory, verify_schema_at_head
+from app.main import create_app
+from tests.conftest import migrate_database
+
+
+def _make_zip_bytes(entries: dict[str, str]) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, content in entries.items():
+            archive.writestr(name, content)
+    return buf.getvalue()
+
+
+def test_fresh_sqlite_migrates_to_head_and_passes_check(tmp_path):
+    url = URL.create("sqlite", database=str(tmp_path / "fresh.db")).render_as_string(hide_password=False)
+    migrate_database(url)
+    engine = make_engine(url)
+    try:
+        verify_schema_at_head(engine)
+        tables = set(inspect(engine).get_table_names())
+        for name in ("users", "sessions", "auth_throttles", "organisations", "memberships", "scans", "outbox"):
+            assert name in tables
+    finally:
+        engine.dispose()
+
+
+def test_api_refuses_to_start_on_unmigrated_database(tmp_path):
+    url = URL.create("sqlite", database=str(tmp_path / "empty.db")).render_as_string(hide_password=False)
+    app = create_app(url, scan_spool_dir=tmp_path / "spool")
+    with pytest.raises(RuntimeError, match="alembic upgrade head"):
+        with TestClient(app):
+            pass
+
+
+def test_worker_refuses_to_start_on_outdated_schema(tmp_path, monkeypatch):
+    url = URL.create("sqlite", database=str(tmp_path / "old.db")).render_as_string(hide_password=False)
+    migrate_database(url, revision="0001_initial_schema")
+    monkeypatch.setenv("DPDP_DATABASE_URL", url)
+    monkeypatch.setenv("DPDP_SCAN_SPOOL", str(tmp_path / "spool"))
+    monkeypatch.setattr("sys.argv", ["worker", "--once"])
+    with pytest.raises(RuntimeError, match="alembic upgrade head"):
+        worker.main()
+
+
+def test_sqlite_migration_preserves_autoincrement_and_never_reuses_deleted_id(tmp_path):
+    db_path = tmp_path / "seq.db"
+    url = URL.create("sqlite", database=str(db_path)).render_as_string(hide_password=False)
+    migrate_database(url, revision="0001_initial_schema")
+
+    engine = make_engine(url)
+    now = datetime.now(timezone.utc)
+    with engine.begin() as conn:
+        conn.exec_driver_sql(
+            "INSERT INTO users (id, email, password_hash, created_at) VALUES (1, 'a@example.test', 'h', ?)",
+            (now,),
+        )
+        conn.exec_driver_sql(
+            "INSERT INTO scans (id, user_id, filename, created_at, status, error, findings) "
+            "VALUES (1, 1, 'first.zip', ?, 'complete', NULL, '[]')",
+            (now,),
+        )
+        conn.exec_driver_sql(
+            "INSERT INTO scans (id, user_id, filename, created_at, status, error, findings) "
+            "VALUES (2, 1, 'second.zip', ?, 'complete', NULL, '[]')",
+            (now,),
+        )
+        # Delete the newest scan before migrating; sqlite_sequence.seq must stay at 2.
+        conn.exec_driver_sql("DELETE FROM scans WHERE id = 2")
+    engine.dispose()
+
+    migrate_database(url, revision="head")
+
+    engine = make_engine(url)
+    try:
+        verify_schema_at_head(engine)
+        with engine.connect() as conn:
+            ddl = conn.exec_driver_sql(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='scans'"
+            ).scalar_one()
+            assert "AUTOINCREMENT" in ddl.upper()
+        factory = make_session_factory(engine)
+        with factory() as db:
+            org = db.scalar(select(Organisation).where(Organisation.personal_owner_user_id == 1))
+            assert org is not None
+            new_scan = Scan(user_id=1, org_id=org.id, filename="third.zip", status="queued", findings=[])
+            db.add(new_scan)
+            db.commit()
+            assert new_scan.id == 3
+    finally:
+        engine.dispose()
+
+
+def test_pre_leases_legacy_database_migrates_and_completes_queued_scan(tmp_path, monkeypatch):
+    """Simulate the earliest schema: no outbox lease cols, no auth_throttles, no CSRF col, no AUTOINCREMENT."""
+    db_path = tmp_path / "pre-leases.db"
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    upload_id = uuid.uuid4().hex
+    (spool / f"{upload_id}.zip").write_bytes(_make_zip_bytes({"src/app.py": "email = value\n"}))
+    url = URL.create("sqlite", database=str(db_path)).render_as_string(hide_password=False)
+
+    engine = create_engine(url)
+    with engine.begin() as conn:
+        conn.exec_driver_sql(
+            "CREATE TABLE users (id INTEGER PRIMARY KEY, email VARCHAR(320) NOT NULL, "
+            "password_hash VARCHAR(256) NOT NULL, created_at DATETIME NOT NULL)"
+        )
+        conn.exec_driver_sql(
+            "CREATE TABLE sessions (token_hash VARCHAR(64) PRIMARY KEY, user_id INTEGER NOT NULL, "
+            "expires_at DATETIME NOT NULL)"
+        )
+        conn.exec_driver_sql(
+            "CREATE TABLE scans (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, filename VARCHAR(255) NOT NULL, "
+            "created_at DATETIME NOT NULL, status VARCHAR(32) NOT NULL, error TEXT, findings JSON NOT NULL)"
+        )
+        conn.exec_driver_sql(
+            "CREATE TABLE outbox (id INTEGER PRIMARY KEY, event_type VARCHAR(100) NOT NULL, payload JSON NOT NULL, "
+            "created_at DATETIME NOT NULL, processed_at DATETIME, attempts INTEGER NOT NULL)"
+        )
+        conn.exec_driver_sql(
+            "INSERT INTO users VALUES (7, 'legacy@example.test', 'hash', '2026-01-01 00:00:00')"
+        )
+        conn.exec_driver_sql(
+            "INSERT INTO scans VALUES (41, 7, 'legacy.zip', '2026-01-01 00:00:00', 'queued', NULL, '[]')"
+        )
+        conn.exec_driver_sql(
+            "INSERT INTO outbox VALUES (19, 'scan.requested', "
+            f"'{{\"scan_id\": 41, \"upload_id\": \"{upload_id}\"}}', '2026-01-01 00:00:00', NULL, 0)"
+        )
+    engine.dispose()
+
+    migrate_database(url, revision="head")
+
+    engine = make_engine(url)
+    try:
+        verify_schema_at_head(engine)
+        factory = make_session_factory(engine)
+        with factory() as db:
+            org = db.scalar(select(Organisation).where(Organisation.personal_owner_user_id == 7))
+            assert org is not None
+            membership = db.scalar(select(Membership).where(Membership.org_id == org.id, Membership.user_id == 7))
+            assert membership is not None and membership.role == "owner"
+            scan = db.get(Scan, 41)
+            event = db.get(Outbox, 19)
+            assert scan.org_id == org.id
+            assert event.org_id == org.id
+            assert event.user_id == 7
+            assert event.payload["user_id"] == 7
+            assert event.status == "pending"
+
+        monkeypatch.setattr(
+            worker,
+            "run_sandbox_scan",
+            lambda *a, **kw: [{"id": "personal_data_field:src/app.py:1", "rule": "personal_data_field"}],
+        )
+        assert worker.process_one(factory, spool) is True
+        with factory() as db:
+            assert db.get(Scan, 41).status == "complete"
+            assert db.get(Outbox, 19).status == "done"
+    finally:
+        engine.dispose()
+
+
+def test_pre_auth_throttles_and_pre_csrf_schemas_migrate_without_data_loss(tmp_path):
+    # Pre-auth-throttles (has lease cols, missing auth_throttles and sessions.csrf_token_hash).
+    url1 = URL.create("sqlite", database=str(tmp_path / "pre-throttle.db")).render_as_string(hide_password=False)
+    e1 = create_engine(url1)
+    with e1.begin() as conn:
+        conn.exec_driver_sql(
+            "CREATE TABLE users (id INTEGER PRIMARY KEY, email VARCHAR(320) NOT NULL, "
+            "password_hash VARCHAR(256) NOT NULL, created_at DATETIME NOT NULL)"
+        )
+        conn.exec_driver_sql(
+            "CREATE TABLE sessions (token_hash VARCHAR(64) PRIMARY KEY, user_id INTEGER NOT NULL, "
+            "expires_at DATETIME NOT NULL)"
+        )
+        conn.exec_driver_sql(
+            "CREATE TABLE scans (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, "
+            "filename VARCHAR(255) NOT NULL, created_at DATETIME NOT NULL, status VARCHAR(32) NOT NULL, "
+            "error TEXT, findings JSON NOT NULL)"
+        )
+        conn.exec_driver_sql(
+            "CREATE TABLE outbox (id INTEGER PRIMARY KEY, event_type VARCHAR(100) NOT NULL, payload JSON NOT NULL, "
+            "scan_id INTEGER, user_id INTEGER, upload_id VARCHAR(32), created_at DATETIME NOT NULL, "
+            "processed_at DATETIME, attempts INTEGER NOT NULL, status VARCHAR(16) NOT NULL, "
+            "available_at DATETIME NOT NULL, claim_token VARCHAR(64), lease_expires_at DATETIME, finished_at DATETIME)"
+        )
+        conn.exec_driver_sql("INSERT INTO users VALUES (1, 't@example.test', 'h', '2026-01-01 00:00:00')")
+        conn.exec_driver_sql("INSERT INTO scans VALUES (1, 1, 's.zip', '2026-01-01 00:00:00', 'complete', NULL, '[]')")
+        conn.exec_driver_sql("INSERT INTO sessions VALUES ('tok', 1, '2027-01-01 00:00:00')")
+    e1.dispose()
+
+    migrate_database(url1, revision="head")
+    e1 = make_engine(url1)
+    try:
+        verify_schema_at_head(e1)
+        assert "auth_throttles" in set(inspect(e1).get_table_names())
+        assert "csrf_token_hash" in {c["name"] for c in inspect(e1).get_columns("sessions")}
+        with make_session_factory(e1)() as db:
+            assert db.get(Scan, 1).filename == "s.zip"
+    finally:
+        e1.dispose()
+
+    # Pre-CSRF (has auth_throttles, missing sessions.csrf_token_hash).
+    url2 = URL.create("sqlite", database=str(tmp_path / "pre-csrf.db")).render_as_string(hide_password=False)
+    migrate_database(url2, revision="0001_initial_schema")
+    e2 = make_engine(url2)
+    with e2.begin() as conn:
+        conn.exec_driver_sql("INSERT INTO users VALUES (1, 'c@example.test', 'h', '2026-01-01 00:00:00')")
+        conn.exec_driver_sql("INSERT INTO scans VALUES (1, 1, 'c.zip', '2026-01-01 00:00:00', 'complete', NULL, '[]')")
+    e2.dispose()
+    migrate_database(url2, revision="head")
+    e2 = make_engine(url2)
+    try:
+        verify_schema_at_head(e2)
+        with make_session_factory(e2)() as db:
+            assert db.get(Scan, 1).filename == "c.zip"
+            assert db.scalar(select(Organisation).where(Organisation.personal_owner_user_id == 1)) is not None
+    finally:
+        e2.dispose()
+
+
+def test_mysql_migration_preserves_data_and_backfills_personal_org():
+    mysql_url = os.getenv("DPDP_TEST_MYSQL_URL")
+    if not mysql_url:
+        pytest.skip("DPDP_TEST_MYSQL_URL is only set by the MySQL CI job")
+
+    from sqlalchemy.engine import make_url
+
+    parsed = make_url(mysql_url)
+    temp_db = f"dpdp_mig_{uuid.uuid4().hex[:12]}"
+    admin_engine = create_engine(parsed.set(database="mysql"))
+    try:
+        with admin_engine.begin() as conn:
+            conn.exec_driver_sql(f"CREATE DATABASE `{temp_db}`")
+        temp_url = parsed.set(database=temp_db).render_as_string(hide_password=False)
+        migrate_database(temp_url, revision="0001_initial_schema")
+
+        temp_engine = make_engine(temp_url)
+        now = datetime.now(timezone.utc)
+        with temp_engine.begin() as conn:
+            conn.exec_driver_sql(
+                "INSERT INTO users (id, email, password_hash, created_at) VALUES (5, 'my@example.test', 'h', %s)",
+                (now,),
+            )
+            conn.exec_driver_sql(
+                "INSERT INTO scans (id, user_id, filename, created_at, status, error, findings) "
+                "VALUES (12, 5, 'mysql-keep.zip', %s, 'complete', NULL, '[]')",
+                (now,),
+            )
+        temp_engine.dispose()
+
+        migrate_database(temp_url, revision="head")
+
+        temp_engine = make_engine(temp_url)
+        try:
+            verify_schema_at_head(temp_engine)
+            with make_session_factory(temp_engine)() as db:
+                user = db.get(User, 5)
+                scan = db.get(Scan, 12)
+                org = db.scalar(select(Organisation).where(Organisation.personal_owner_user_id == 5))
+                assert user is not None and org is not None
+                assert scan is not None and scan.org_id == org.id and scan.filename == "mysql-keep.zip"
+        finally:
+            temp_engine.dispose()
+    finally:
+        with admin_engine.begin() as conn:
+            conn.exec_driver_sql(f"DROP DATABASE IF EXISTS `{temp_db}`")
+        admin_engine.dispose()

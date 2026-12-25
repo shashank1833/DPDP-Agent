@@ -13,13 +13,15 @@ from sqlalchemy.orm import sessionmaker
 
 import app.sandbox as sandbox
 import app.worker as worker
-from app.db import Base, Outbox, Scan, User, make_engine, make_session_factory, upgrade_outbox_schema
+from app.db import Base, Membership, Organisation, Outbox, Scan, User, make_engine, make_session_factory
+from tests.conftest import migrate_database
 
 
 @pytest.fixture
 def worker_env(tmp_path):
-    engine = make_engine(f"sqlite:///{tmp_path / 'worker.db'}")
-    Base.metadata.create_all(engine)
+    url = f"sqlite:///{tmp_path / 'worker.db'}"
+    migrate_database(url)
+    engine = make_engine(url)
     factory = make_session_factory(engine)
     spool = tmp_path / "spool"
     spool.mkdir()
@@ -27,6 +29,10 @@ def worker_env(tmp_path):
         user = User(email="worker@example.test", password_hash="test")
         db.add(user)
         db.flush()
+        org = Organisation(name="Personal workspace", personal_owner_user_id=user.id)
+        db.add(org)
+        db.flush()
+        db.add(Membership(org_id=org.id, user_id=user.id, role="owner"))
         user_id = user.id
         db.commit()
     yield factory, spool, user_id
@@ -41,11 +47,19 @@ def queue_scan(factory: sessionmaker, spool, user_id: int, content: str = "email
         archive.writestr("src/profile.py", content)
     archive_path.write_bytes(stream.getvalue())
     with factory() as db:
-        scan = Scan(user_id=user_id, filename="source.zip", status="queued", findings=[])
+        from sqlalchemy import select
+        org = db.scalar(select(Organisation).where(Organisation.personal_owner_user_id == user_id))
+        scan = Scan(user_id=user_id, org_id=org.id, filename="source.zip", status="queued", findings=[])
         db.add(scan)
         db.flush()
-        event = Outbox(event_type="scan.requested", scan_id=scan.id, user_id=user_id, upload_id=upload_id,
-                       payload={"scan_id": scan.id, "user_id": user_id, "upload_id": upload_id})
+        event = Outbox(
+            event_type="scan.requested",
+            scan_id=scan.id,
+            user_id=user_id,
+            org_id=org.id,
+            upload_id=upload_id,
+            payload={"scan_id": scan.id, "user_id": user_id, "org_id": org.id, "upload_id": upload_id},
+        )
         db.add(event)
         db.commit()
         return scan.id, event.id, archive_path
@@ -392,30 +406,6 @@ def test_cleanup_removes_dead_upload_only_after_retention(worker_env):
     assert upload_path.exists()
     worker.cleanup_uploads(factory, spool, now=datetime.now(timezone.utc) + worker.DEAD_UPLOAD_RETENTION + timedelta(seconds=1))
     assert not upload_path.exists()
-
-
-def test_existing_outbox_schema_is_upgraded_idempotently(tmp_path):
-    engine = make_engine(f"sqlite:///{tmp_path / 'legacy.db'}")
-    with engine.begin() as connection:
-        connection.exec_driver_sql(
-            "CREATE TABLE outbox (id INTEGER PRIMARY KEY, event_type VARCHAR(100), payload JSON, "
-            "created_at DATETIME, processed_at DATETIME, attempts INTEGER)"
-        )
-        connection.exec_driver_sql(
-            "INSERT INTO outbox (id, event_type, payload, created_at, processed_at, attempts) "
-            "VALUES (1, 'scan.requested', '{\"scan_id\": 1}', '2026-01-01 00:00:00', NULL, 0)"
-        )
-        connection.exec_driver_sql(
-            "INSERT INTO outbox (id, event_type, payload, created_at, processed_at, attempts) "
-            "VALUES (2, 'scan.requested', '{\"scan_id\": 2}', '2026-01-01 00:00:00', '2026-01-01 00:01:00', 1)"
-        )
-    upgrade_outbox_schema(engine)
-    upgrade_outbox_schema(engine)
-    with engine.connect() as connection:
-        rows = connection.exec_driver_sql("SELECT id, status, available_at, finished_at FROM outbox ORDER BY id").all()
-    assert rows[0][1] == "cancelled" and rows[0][2] is not None
-    assert rows[1][1] == "done" and rows[1][3] is not None
-    engine.dispose()
 
 
 def test_old_zip_without_outbox_row_is_cleaned_up(worker_env):
