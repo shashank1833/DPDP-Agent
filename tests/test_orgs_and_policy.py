@@ -212,3 +212,43 @@ def test_last_owner_cannot_be_removed_concurrently(app_instance):
                 )
             )
             assert remaining_owners == 1
+
+
+def test_personal_org_original_owner_cannot_be_removed_by_anyone(app_instance):
+    with TestClient(app_instance, base_url="https://testserver") as owner_client, TestClient(
+        app_instance, base_url="https://testserver"
+    ) as co_owner_client:
+        owner = _register(owner_client, "personal-orig@example.test")
+        co_owner = _register(co_owner_client, "personal-co@example.test")
+        personal_org_id = owner["personal_org_id"]
+
+        # Add a second owner to the personal organisation.
+        assert owner_client.post(
+            f"/api/organisations/{personal_org_id}/members",
+            headers=_csrf(owner_client),
+            json={"email": "personal-co@example.test", "role": "owner"},
+        ).status_code == 201
+
+        members = owner_client.get(f"/api/organisations/{personal_org_id}/members").json()
+        orig_member = next(m for m in members if m["user_id"] == owner["id"])
+        co_member = next(m for m in members if m["user_id"] == co_owner["id"])
+        assert orig_member["is_personal_owner"] is True
+        assert co_member["is_personal_owner"] is False
+
+        # Neither the original owner themselves nor another owner can remove the original owner.
+        self_remove = owner_client.delete(
+            f"/api/organisations/{personal_org_id}/members/{owner['id']}",
+            headers=_csrf(owner_client),
+        )
+        assert self_remove.status_code == 409
+        other_remove = co_owner_client.delete(
+            f"/api/organisations/{personal_org_id}/members/{owner['id']}",
+            headers=_csrf(co_owner_client),
+        )
+        assert other_remove.status_code == 409
+
+        # The added co-owner can still be removed normally.
+        assert owner_client.delete(
+            f"/api/organisations/{personal_org_id}/members/{co_owner['id']}",
+            headers=_csrf(owner_client),
+        ).status_code == 204

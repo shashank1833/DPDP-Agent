@@ -239,6 +239,11 @@ test("shared organisation selector lets reviewer find and review scans without u
   await pageRev.getByRole("button", { name: "Create account" }).click();
   await expect(pageRev).toHaveURL(/\/scans$/);
 
+  // Owner visits Organisations: personal org's original owner has no Remove button.
+  await pageOwner.getByRole("link", { name: "Organisations" }).click();
+  await expect(pageOwner.getByText("Original owner")).toBeVisible();
+  await expect(pageOwner.getByRole("button", { name: "Remove" })).toHaveCount(0);
+
   // Owner creates a shared organisation and adds the reviewer.
   await pageOwner.getByRole("link", { name: "Organisations" }).click();
   await pageOwner.getByLabel("New organisation name").fill("Shared Review Team");

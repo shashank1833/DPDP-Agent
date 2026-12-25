@@ -283,3 +283,169 @@ def test_mysql_migration_preserves_data_and_backfills_personal_org():
         with admin_engine.begin() as conn:
             conn.exec_driver_sql(f"DROP DATABASE IF EXISTS `{temp_db}`")
         admin_engine.dispose()
+
+
+def test_alembic_cli_upgrade_head_on_empty_and_legacy_sqlite(tmp_path):
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+
+    # Empty SQLite database.
+    empty_url = URL.create("sqlite", database=str(tmp_path / "cli-empty.db")).render_as_string(hide_password=False)
+    env = os.environ.copy()
+    env["DPDP_DATABASE_URL"] = empty_url
+    res = subprocess.run(
+        [sys.executable, "-m", "alembic", "upgrade", "head"],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res.returncode == 0, f"alembic CLI failed on empty SQLite:\n{res.stderr}"
+    e_empty = make_engine(empty_url)
+    try:
+        verify_schema_at_head(e_empty)
+    finally:
+        e_empty.dispose()
+
+    # Legacy SQLite database (no lease cols, no auth_throttles, no CSRF col).
+    legacy_url = URL.create("sqlite", database=str(tmp_path / "cli-legacy.db")).render_as_string(hide_password=False)
+    legacy_engine = create_engine(legacy_url)
+    with legacy_engine.begin() as conn:
+        conn.exec_driver_sql(
+            "CREATE TABLE users (id INTEGER PRIMARY KEY, email VARCHAR(320) NOT NULL, "
+            "password_hash VARCHAR(256) NOT NULL, created_at DATETIME NOT NULL)"
+        )
+        conn.exec_driver_sql(
+            "CREATE TABLE sessions (token_hash VARCHAR(64) PRIMARY KEY, user_id INTEGER NOT NULL, "
+            "expires_at DATETIME NOT NULL)"
+        )
+        conn.exec_driver_sql(
+            "CREATE TABLE scans (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, filename VARCHAR(255) NOT NULL, "
+            "created_at DATETIME NOT NULL, status VARCHAR(32) NOT NULL, error TEXT, findings JSON NOT NULL)"
+        )
+        conn.exec_driver_sql(
+            "CREATE TABLE outbox (id INTEGER PRIMARY KEY, event_type VARCHAR(100) NOT NULL, payload JSON NOT NULL, "
+            "created_at DATETIME NOT NULL, processed_at DATETIME, attempts INTEGER NOT NULL)"
+        )
+        conn.exec_driver_sql("INSERT INTO users VALUES (1, 'cli@example.test', 'h', '2026-01-01 00:00:00')")
+        conn.exec_driver_sql("INSERT INTO scans VALUES (1, 1, 'cli.zip', '2026-01-01 00:00:00', 'complete', NULL, '[]')")
+    legacy_engine.dispose()
+
+    env["DPDP_DATABASE_URL"] = legacy_url
+    res2 = subprocess.run(
+        [sys.executable, "-m", "alembic", "upgrade", "head"],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res2.returncode == 0, f"alembic CLI failed on legacy SQLite:\n{res2.stderr}"
+    e_legacy = make_engine(legacy_url)
+    try:
+        verify_schema_at_head(e_legacy)
+        with make_session_factory(e_legacy)() as db:
+            org = db.scalar(select(Organisation).where(Organisation.personal_owner_user_id == 1))
+            assert org is not None
+            assert db.get(Scan, 1).org_id == org.id
+    finally:
+        e_legacy.dispose()
+
+
+def test_alembic_cli_upgrade_head_on_empty_and_legacy_mysql():
+    import subprocess
+    import sys
+    from pathlib import Path
+    from sqlalchemy.engine import make_url
+
+    mysql_url = os.getenv("DPDP_TEST_MYSQL_URL")
+    if not mysql_url:
+        pytest.skip("DPDP_TEST_MYSQL_URL is only set by the MySQL CI job")
+
+    root = Path(__file__).resolve().parents[1]
+    parsed = make_url(mysql_url)
+    admin_engine = create_engine(parsed.set(database="mysql"))
+    empty_db = f"dpdp_cli_empty_{uuid.uuid4().hex[:10]}"
+    legacy_db = f"dpdp_cli_legacy_{uuid.uuid4().hex[:10]}"
+    try:
+        with admin_engine.begin() as conn:
+            conn.exec_driver_sql(f"CREATE DATABASE `{empty_db}`")
+            conn.exec_driver_sql(f"CREATE DATABASE `{legacy_db}`")
+
+        empty_url = parsed.set(database=empty_db).render_as_string(hide_password=False)
+        env = os.environ.copy()
+        env["DPDP_DATABASE_URL"] = empty_url
+        res = subprocess.run(
+            [sys.executable, "-m", "alembic", "upgrade", "head"],
+            cwd=root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert res.returncode == 0, f"alembic CLI failed on empty MySQL:\n{res.stderr}"
+        e_empty = make_engine(empty_url)
+        try:
+            verify_schema_at_head(e_empty)
+        finally:
+            e_empty.dispose()
+
+        legacy_url = parsed.set(database=legacy_db).render_as_string(hide_password=False)
+        legacy_engine = make_engine(legacy_url)
+        with legacy_engine.begin() as conn:
+            conn.exec_driver_sql(
+                "CREATE TABLE users (id INT PRIMARY KEY AUTO_INCREMENT, email VARCHAR(320) NOT NULL, "
+                "password_hash VARCHAR(256) NOT NULL, created_at DATETIME NOT NULL)"
+            )
+            conn.exec_driver_sql(
+                "CREATE TABLE sessions (token_hash VARCHAR(64) PRIMARY KEY, user_id INT NOT NULL, "
+                "expires_at DATETIME NOT NULL)"
+            )
+            conn.exec_driver_sql(
+                "CREATE TABLE scans (id INT PRIMARY KEY AUTO_INCREMENT, user_id INT NOT NULL, "
+                "filename VARCHAR(255) NOT NULL, created_at DATETIME NOT NULL, status VARCHAR(32) NOT NULL, "
+                "error TEXT, findings JSON NOT NULL)"
+            )
+            conn.exec_driver_sql(
+                "CREATE TABLE outbox (id INT PRIMARY KEY AUTO_INCREMENT, event_type VARCHAR(100) NOT NULL, "
+                "payload JSON NOT NULL, created_at DATETIME NOT NULL, processed_at DATETIME NULL, "
+                "attempts INT NOT NULL)"
+            )
+            conn.exec_driver_sql(
+                "INSERT INTO users (id, email, password_hash, created_at) "
+                "VALUES (3, 'mcli@example.test', 'h', '2026-01-01 00:00:00')"
+            )
+            conn.exec_driver_sql(
+                "INSERT INTO scans (id, user_id, filename, created_at, status, error, findings) "
+                "VALUES (9, 3, 'mcli.zip', '2026-01-01 00:00:00', 'complete', NULL, '[]')"
+            )
+        legacy_engine.dispose()
+
+        env["DPDP_DATABASE_URL"] = legacy_url
+        res2 = subprocess.run(
+            [sys.executable, "-m", "alembic", "upgrade", "head"],
+            cwd=root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert res2.returncode == 0, f"alembic CLI failed on legacy MySQL:\n{res2.stderr}"
+        e_legacy = make_engine(legacy_url)
+        try:
+            verify_schema_at_head(e_legacy)
+            with make_session_factory(e_legacy)() as db:
+                org = db.scalar(select(Organisation).where(Organisation.personal_owner_user_id == 3))
+                assert org is not None
+                assert db.get(Scan, 9).org_id == org.id
+        finally:
+            e_legacy.dispose()
+    finally:
+        with admin_engine.begin() as conn:
+            conn.exec_driver_sql(f"DROP DATABASE IF EXISTS `{empty_db}`")
+            conn.exec_driver_sql(f"DROP DATABASE IF EXISTS `{legacy_db}`")
+        admin_engine.dispose()

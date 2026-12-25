@@ -17,6 +17,7 @@ export interface Member {
   user_id: number;
   email: string;
   role: "owner" | "reviewer";
+  is_personal_owner: boolean;
   created_at: string;
 }
 

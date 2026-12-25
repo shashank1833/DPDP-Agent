@@ -551,7 +551,7 @@ def create_app(database_url: str | None = None, scan_spool_dir: str | Path | Non
         user: User = Depends(current_user),
         db: DbSession = Depends(get_db),
     ) -> list[dict[str, object]]:
-        require_org_permission(db, user, org_id, "member:read")
+        org, _ = require_org_permission(db, user, org_id, "member:read")
         rows = db.execute(
             select(Membership, User.email)
             .join(User, User.id == Membership.user_id)
@@ -563,6 +563,7 @@ def create_app(database_url: str | None = None, scan_spool_dir: str | Path | Non
                 "user_id": membership.user_id,
                 "email": email,
                 "role": membership.role,
+                "is_personal_owner": org.personal_owner_user_id == membership.user_id,
                 "created_at": membership.created_at,
             }
             for membership, email in rows
@@ -649,6 +650,10 @@ def create_app(database_url: str | None = None, scan_spool_dir: str | Path | Non
             db.rollback()
             raise HTTPException(403, "You do not have permission to perform this action.")
 
+        org = db.get(Organisation, org_id)
+        if org is not None and org.personal_owner_user_id == member_user_id:
+            db.rollback()
+            raise HTTPException(409, "Cannot remove the original owner of a personal organisation.")
         target = db.scalar(
             select(Membership).where(
                 Membership.org_id == org_id,

@@ -212,7 +212,7 @@ export function OrgsPage() {
                   <span className="break-all font-medium">{member.email}</span>
                   <span className="ml-2 status-badge status-info">{member.role}</span>
                 </div>
-                {isOwner ? (
+                {isOwner && !member.is_personal_owner ? (
                   <button
                     type="button"
                     className="button button-ghost min-h-[34px] px-3 py-1 text-xs text-danger"
@@ -221,6 +221,8 @@ export function OrgsPage() {
                   >
                     Remove
                   </button>
+                ) : member.is_personal_owner ? (
+                  <span className="text-xs text-muted">Original owner</span>
                 ) : null}
               </div>
             ))}
