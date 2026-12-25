@@ -248,7 +248,8 @@ def _finish_failure(factory: sessionmaker, claim: Claim, error: Exception) -> tu
                 return False, False
             scan_result = db.execute(
                 update(Scan).where(Scan.id == claim.scan_id, Scan.user_id == claim.user_id).values(
-                    status="queued", error=None
+                    status="queued",
+                    error="Scanner is temporarily unavailable; waiting to retry.",
                 )
             )
             if scan_result.rowcount != 1:

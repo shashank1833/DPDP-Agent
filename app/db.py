@@ -31,6 +31,7 @@ class Session(Base):
     token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    csrf_token_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
 
 class AuthThrottle(Base):
@@ -84,6 +85,16 @@ def make_engine(database_url: str):
 
 def make_session_factory(engine):
     return sessionmaker(bind=engine, autoflush=False, autocommit=False)
+
+
+def upgrade_session_schema(engine) -> None:
+    """Add CSRF token hash column to existing sessions tables."""
+    if not inspect(engine).has_table("sessions"):
+        return
+    existing = {column["name"] for column in inspect(engine).get_columns("sessions")}
+    if "csrf_token_hash" not in existing:
+        with engine.begin() as connection:
+            connection.exec_driver_sql("ALTER TABLE sessions ADD COLUMN csrf_token_hash VARCHAR(64) NULL")
 
 
 def upgrade_outbox_schema(engine) -> None:

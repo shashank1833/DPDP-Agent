@@ -1,0 +1,173 @@
+export interface User {
+  id: number;
+  email: string;
+  created_at: string;
+}
+
+export interface ScanSummary {
+  id: number;
+  filename: string;
+  created_at: string;
+  status: string;
+  scanner_waiting: boolean;
+  status_message: string | null;
+  finding_count: number;
+  notice_count: number;
+}
+
+export interface Finding {
+  id: string;
+  rule: string;
+  title: string;
+  severity: "low" | "medium" | "high";
+  file: string;
+  line: number;
+  explanation: string;
+  status: "needs_review" | "confirmed" | "not_applicable";
+  review_note?: string;
+}
+
+export interface ScanNotice {
+  id: string;
+  rule: string;
+  title: string;
+  severity: "low" | "medium" | "high";
+  file: string;
+  line: number;
+  explanation: string;
+  status: string;
+}
+
+export interface ScanDetail extends ScanSummary {
+  error: string | null;
+  findings: Finding[];
+  notices: ScanNotice[];
+  notice: string;
+}
+
+export class ApiError extends Error {
+  status: number;
+  retryAfter: number | null;
+
+  constructor(status: number, message: string, retryAfter: number | null = null) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.retryAfter = retryAfter;
+  }
+}
+
+export function getCsrfToken(): string {
+  const match = document.cookie.match(/(?:^|;\s*)dpdp_csrf=([^;]+)/);
+  return match ? decodeURIComponent(match[1]) : "";
+}
+
+async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const method = (init.method || "GET").toUpperCase();
+  const headers = new Headers(init.headers);
+  if (["POST", "PATCH", "PUT", "DELETE"].includes(method)) {
+    const csrf = getCsrfToken();
+    if (csrf) {
+      headers.set("X-CSRF-Token", csrf);
+    }
+  }
+  const response = await fetch(path, {
+    ...init,
+    credentials: "include",
+    headers,
+  });
+
+  if (response.status === 204) {
+    return undefined as T;
+  }
+
+  let body: unknown = null;
+  const contentType = response.headers.get("content-type") || "";
+  if (contentType.includes("application/json")) {
+    try {
+      body = await response.json();
+    } catch {
+      body = null;
+    }
+  }
+
+  if (!response.ok) {
+    const detail =
+      body && typeof body === "object" && "detail" in body && typeof body.detail === "string"
+        ? body.detail
+        : `Request failed (${response.status}).`;
+    const retryHeader = response.headers.get("retry-after");
+    const retryAfter = retryHeader && /^\d+$/.test(retryHeader) ? Number(retryHeader) : null;
+    throw new ApiError(response.status, detail, retryAfter);
+  }
+
+  return body as T;
+}
+
+export function getMe(): Promise<User> {
+  return apiFetch<User>("/api/auth/me");
+}
+
+export function registerAccount(email: string, password: string): Promise<{ user: User }> {
+  return apiFetch<{ user: User }>("/api/auth/register", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email, password }),
+  });
+}
+
+export function loginAccount(email: string, password: string): Promise<{ user: User }> {
+  return apiFetch<{ user: User }>("/api/auth/login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email, password }),
+  });
+}
+
+export function logoutAccount(): Promise<{ status: string }> {
+  return apiFetch<{ status: string }>("/api/auth/logout", { method: "POST" });
+}
+
+export function listScans(): Promise<ScanSummary[]> {
+  return apiFetch<ScanSummary[]>("/api/scans");
+}
+
+export function getScan(scanId: number): Promise<ScanDetail> {
+  return apiFetch<ScanDetail>(`/api/scans/${scanId}`);
+}
+
+export function uploadScanZip(file: File): Promise<ScanDetail> {
+  const form = new FormData();
+  form.append("file", file);
+  return apiFetch<ScanDetail>("/api/scans", {
+    method: "POST",
+    body: form,
+  });
+}
+
+export function deleteScan(scanId: number): Promise<void> {
+  return apiFetch<void>(`/api/scans/${scanId}`, { method: "DELETE" });
+}
+
+export function reviewFinding(
+  scanId: number,
+  findingId: string,
+  status: Finding["status"],
+  note: string,
+): Promise<ScanDetail> {
+  return apiFetch<ScanDetail>(`/api/scans/${scanId}/findings`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ finding_id: findingId, status, note }),
+  });
+}
+
+export function formatApiError(error: unknown, fallback = "Something went wrong. Please try again."): string {
+  if (error instanceof ApiError) {
+    if (error.status === 429 && error.retryAfter) {
+      return `${error.message} Try again in ${error.retryAfter} seconds.`;
+    }
+    return error.message;
+  }
+  return fallback;
+}

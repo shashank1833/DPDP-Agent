@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import io
 import ipaddress
 import asyncio
@@ -16,7 +18,7 @@ from typing import Annotated, Literal
 
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, Response, UploadFile
 from fastapi.encoders import jsonable_encoder
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import case, delete, select, update
 from sqlalchemy.dialects.mysql import insert as mysql_insert
@@ -24,15 +26,30 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session as DbSession
 
-from .db import AuthThrottle, Base, Outbox, Scan, Session, User, make_engine, make_session_factory, upgrade_outbox_schema, upgrade_scan_ids
+from .db import (
+    AuthThrottle,
+    Base,
+    Outbox,
+    Scan,
+    Session,
+    User,
+    make_engine,
+    make_session_factory,
+    upgrade_outbox_schema,
+    upgrade_scan_ids,
+    upgrade_session_schema,
+)
 from .scanner import scan_directory
 from .security import hash_password, new_session_token, token_digest, verify_password
 
-STATIC_DIR = Path(__file__).parent / "static"
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 MAX_EXTRACTED_BYTES = 50 * 1024 * 1024
 MAX_ARCHIVE_FILES = 3000
 SESSION_HOURS = 12
+SESSION_COOKIE_NAME = "dpdp_session"
+CSRF_COOKIE_NAME = "dpdp_csrf"
+CSRF_HEADER_NAME = "X-CSRF-Token"
+SKIPPED_FINDINGS_RULE = "scanner_skipped_findings"
 DUMMY_PASSWORD_HASH = hash_password("constant-time-login-check-placeholder")
 AUTH_WINDOW = timedelta(minutes=15)
 AUTH_ATTEMPT_LIMIT = 5
@@ -54,15 +71,43 @@ def get_db() -> DbSession:
     raise RuntimeError("get_db must be provided by the app dependency override")
 
 
-def current_user(
-    authorization: Annotated[str | None, Header()] = None,
-    db: DbSession = Depends(get_db),
-) -> User:
-    if not authorization or not authorization.startswith("Bearer "):
-        raise HTTPException(401, "Sign in to continue.")
-    token = authorization[7:].strip()
+def _cookie_secure() -> bool:
+    return os.getenv("DPDP_COOKIE_SECURE", "true").strip().lower() not in {"0", "false", "no"}
+
+
+def _set_auth_cookies(response: Response, session_token: str, csrf_token: str) -> None:
+    secure = _cookie_secure()
+    max_age = SESSION_HOURS * 3600
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=session_token,
+        httponly=True,
+        secure=secure,
+        samesite="lax",
+        path="/",
+        max_age=max_age,
+    )
+    response.set_cookie(
+        key=CSRF_COOKIE_NAME,
+        value=csrf_token,
+        httponly=False,
+        secure=secure,
+        samesite="lax",
+        path="/",
+        max_age=max_age,
+    )
+
+
+def _clear_auth_cookies(response: Response) -> None:
+    secure = _cookie_secure()
+    response.delete_cookie(key=SESSION_COOKIE_NAME, path="/", samesite="lax", secure=secure, httponly=True)
+    response.delete_cookie(key=CSRF_COOKIE_NAME, path="/", samesite="lax", secure=secure, httponly=False)
+
+
+def current_session(request: Request, db: DbSession = Depends(get_db)) -> Session:
+    token = request.cookies.get(SESSION_COOKIE_NAME, "").strip()
     if not token or len(token) > 128:
-        raise HTTPException(401, "Session is invalid or expired.")
+        raise HTTPException(401, "Sign in to continue.")
     session = db.get(Session, token_digest(token))
     now = datetime.now(timezone.utc)
     if not session or _as_utc(session.expires_at) <= now:
@@ -70,10 +115,33 @@ def current_user(
             db.delete(session)
             db.commit()
         raise HTTPException(401, "Session is invalid or expired.")
+    return session
+
+
+def current_user(session: Session = Depends(current_session), db: DbSession = Depends(get_db)) -> User:
     user = db.get(User, session.user_id)
     if not user:
         raise HTTPException(401, "Session is invalid or expired.")
     return user
+
+
+def require_csrf(
+    request: Request,
+    x_csrf_token: Annotated[str | None, Header(alias=CSRF_HEADER_NAME)] = None,
+    session: Session = Depends(current_session),
+) -> Session:
+    cookie_token = request.cookies.get(CSRF_COOKIE_NAME, "").strip()
+    header_token = (x_csrf_token or "").strip()
+    if (
+        not cookie_token
+        or not header_token
+        or not session.csrf_token_hash
+        or len(header_token) > 128
+        or not hmac.compare_digest(cookie_token, header_token)
+        or not hmac.compare_digest(token_digest(header_token), session.csrf_token_hash)
+    ):
+        raise HTTPException(403, "CSRF token is missing or invalid.")
+    return session
 
 
 def _as_utc(value: datetime) -> datetime:
@@ -240,15 +308,32 @@ def _return_ip_reservation(db: DbSession, ip_key: str) -> None:
     db.commit()
 
 
+def _split_findings_and_notices(raw_findings: list[dict]) -> tuple[list[dict], list[dict]]:
+    findings: list[dict] = []
+    notices: list[dict] = []
+    for item in raw_findings:
+        if isinstance(item, dict) and item.get("rule") == SKIPPED_FINDINGS_RULE:
+            notices.append(item)
+        else:
+            findings.append(item)
+    return findings, notices
+
+
 def _scan_data(scan: Scan) -> dict[str, object]:
+    findings, notices = _split_findings_and_notices(scan.findings or [])
+    scanner_waiting = bool(scan.status == "queued" and scan.error)
     return {
         "id": scan.id,
         "filename": scan.filename,
         "created_at": scan.created_at,
         "status": scan.status,
-        "error": scan.error,
-        "finding_count": len(scan.findings),
-        "findings": scan.findings,
+        "scanner_waiting": scanner_waiting,
+        "status_message": scan.error if scanner_waiting else None,
+        "error": None if scanner_waiting else scan.error,
+        "finding_count": len(findings),
+        "notice_count": len(notices),
+        "findings": findings,
+        "notices": notices,
         "notice": "Heuristic scan only. Review each result with a developer and qualified privacy counsel.",
     }
 
@@ -265,6 +350,7 @@ def create_app(database_url: str | None = None, scan_spool_dir: str | Path | Non
     async def lifespan(application: FastAPI):
         Base.metadata.create_all(engine)
         upgrade_scan_ids(engine)
+        upgrade_session_schema(engine)
         upgrade_outbox_schema(engine)
         spool_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(spool_dir, 0o700)
@@ -309,16 +395,13 @@ def create_app(database_url: str | None = None, scan_spool_dir: str | Path | Non
 
     application.dependency_overrides[get_db] = database_session
 
-    @application.get("/")
-    def home() -> FileResponse:
-        return FileResponse(STATIC_DIR / "index.html")
-
     @application.get("/api/health")
     def health() -> dict[str, str]:
         return {"status": "ok", "mode": "local-source-scan"}
 
     @application.post("/api/auth/register")
-    def register(credentials: Credentials, request: Request, db: DbSession = Depends(get_db)) -> dict[str, object]:
+    def register(credentials: Credentials, request: Request, response: Response,
+                 db: DbSession = Depends(get_db)) -> dict[str, object]:
         email = credentials.email.strip().lower()
         keys = _throttle_keys("register", email, _client_ip(request))
         retry_after = _reserve_auth_attempt(db, keys)
@@ -334,17 +417,24 @@ def create_app(database_url: str | None = None, scan_spool_dir: str | Path | Non
         try:
             db.flush()
             token = new_session_token()
-            db.add(Session(token_hash=token_digest(token), user_id=user.id,
-                           expires_at=datetime.now(timezone.utc) + timedelta(hours=SESSION_HOURS)))
+            csrf_token = new_session_token()
+            db.add(Session(
+                token_hash=token_digest(token),
+                user_id=user.id,
+                expires_at=datetime.now(timezone.utc) + timedelta(hours=SESSION_HOURS),
+                csrf_token_hash=token_digest(csrf_token),
+            ))
             db.commit()
         except IntegrityError:
             db.rollback()
             raise HTTPException(409, "An account already exists for that email.")
         db.refresh(user)
-        return {"access_token": token, "user": _user_data(user)}
+        _set_auth_cookies(response, token, csrf_token)
+        return {"user": _user_data(user)}
 
     @application.post("/api/auth/login")
-    def login(credentials: Credentials, request: Request, db: DbSession = Depends(get_db)) -> dict[str, object]:
+    def login(credentials: Credentials, request: Request, response: Response,
+              db: DbSession = Depends(get_db)) -> dict[str, object]:
         email = credentials.email.strip().lower()
         keys = _throttle_keys("login", email, _client_ip(request))
         retry_after = _reserve_auth_attempt(db, keys)
@@ -359,19 +449,23 @@ def create_app(database_url: str | None = None, scan_spool_dir: str | Path | Non
         _clear_auth_throttle(db, keys[:1])
         _return_ip_reservation(db, keys[1])
         token = new_session_token()
-        db.add(Session(token_hash=token_digest(token), user_id=user.id,
-                       expires_at=datetime.now(timezone.utc) + timedelta(hours=SESSION_HOURS)))
+        csrf_token = new_session_token()
+        db.add(Session(
+            token_hash=token_digest(token),
+            user_id=user.id,
+            expires_at=datetime.now(timezone.utc) + timedelta(hours=SESSION_HOURS),
+            csrf_token_hash=token_digest(csrf_token),
+        ))
         db.commit()
-        return {"access_token": token, "user": _user_data(user)}
+        _set_auth_cookies(response, token, csrf_token)
+        return {"user": _user_data(user)}
 
     @application.post("/api/auth/logout")
-    def logout(user: User = Depends(current_user), authorization: Annotated[str, Header()] = "",
+    def logout(response: Response, session: Session = Depends(require_csrf),
                db: DbSession = Depends(get_db)) -> dict[str, str]:
-        token = authorization[7:].strip()
-        session = db.get(Session, token_digest(token))
-        if session and session.user_id == user.id:
-            db.delete(session)
-            db.commit()
+        db.delete(session)
+        db.commit()
+        _clear_auth_cookies(response)
         return {"status": "signed out"}
 
     @application.get("/api/auth/me")
@@ -380,6 +474,7 @@ def create_app(database_url: str | None = None, scan_spool_dir: str | Path | Non
 
     @application.post("/api/scans")
     async def create_scan(file: UploadFile = File(...), user: User = Depends(current_user),
+                          _csrf: Session = Depends(require_csrf),
                           db: DbSession = Depends(get_db)) -> Response:
         filename = (file.filename or "").replace("\\", "/").split("/")[-1]
         if not filename or PurePosixPath(filename).suffix.lower() != ".zip":
@@ -453,9 +548,21 @@ def create_app(database_url: str | None = None, scan_spool_dir: str | Path | Non
     @application.get("/api/scans")
     def list_scans(user: User = Depends(current_user), db: DbSession = Depends(get_db)) -> list[dict[str, object]]:
         records = db.scalars(select(Scan).where(Scan.user_id == user.id).order_by(Scan.created_at.desc())).all()
-        return [{"id": item.id, "filename": item.filename, "created_at": item.created_at,
-                 "status": item.status,
-                 "finding_count": len(item.findings)} for item in records]
+        items: list[dict[str, object]] = []
+        for item in records:
+            findings, notices = _split_findings_and_notices(item.findings or [])
+            scanner_waiting = bool(item.status == "queued" and item.error)
+            items.append({
+                "id": item.id,
+                "filename": item.filename,
+                "created_at": item.created_at,
+                "status": item.status,
+                "scanner_waiting": scanner_waiting,
+                "status_message": item.error if scanner_waiting else None,
+                "finding_count": len(findings),
+                "notice_count": len(notices),
+            })
+        return items
 
     def owned_scan(scan_id: int, user: User, db: DbSession) -> Scan:
         record = db.scalar(select(Scan).where(Scan.id == scan_id, Scan.user_id == user.id))
@@ -470,6 +577,7 @@ def create_app(database_url: str | None = None, scan_spool_dir: str | Path | Non
 
     @application.delete("/api/scans/{scan_id}", status_code=204)
     def delete_scan(scan_id: int, user: User = Depends(current_user),
+                    _csrf: Session = Depends(require_csrf),
                     db: DbSession = Depends(get_db)) -> Response:
         record = owned_scan(scan_id, user, db)
         now = datetime.now(timezone.utc)
@@ -493,10 +601,16 @@ def create_app(database_url: str | None = None, scan_spool_dir: str | Path | Non
 
     @application.patch("/api/scans/{scan_id}/findings")
     def review_finding(scan_id: int, update: ReviewUpdate,
-                       user: User = Depends(current_user), db: DbSession = Depends(get_db)) -> dict[str, object]:
+                       user: User = Depends(current_user),
+                       _csrf: Session = Depends(require_csrf),
+                       db: DbSession = Depends(get_db)) -> dict[str, object]:
         record = owned_scan(scan_id, user, db)
         findings = [dict(finding) for finding in record.findings]
-        finding = next((item for item in findings if item["id"] == update.finding_id), None)
+        finding = next(
+            (item for item in findings
+             if item["id"] == update.finding_id and item.get("rule") != SKIPPED_FINDINGS_RULE),
+            None,
+        )
         if finding is None:
             raise HTTPException(404, "Finding not found.")
         finding["status"] = update.status

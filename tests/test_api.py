@@ -19,7 +19,7 @@ PASSWORD = "a-very-long-test-password"
 def client(tmp_path):
     app = create_app(URL.create("sqlite", database=str(tmp_path / "test.db")).render_as_string(hide_password=False),
                      scan_spool_dir=tmp_path / "scan_jobs")
-    with TestClient(app) as test_client:
+    with TestClient(app, base_url="https://testserver") as test_client:
         yield test_client
 
 
@@ -37,8 +37,9 @@ def register(client, email="owner@example.test"):
     return response.json()
 
 
-def auth(token):
-    return {"Authorization": f"Bearer {token}"}
+def csrf_headers(client):
+    token = client.cookies.get("dpdp_csrf", "")
+    return {"X-CSRF-Token": token}
 
 
 def _stub_sandbox_scan(spool_dir, upload_id, *, abort=None, config=None):
@@ -62,30 +63,47 @@ def _stub_sandbox_scan(spool_dir, upload_id, *, abort=None, config=None):
         return scan_directory(root)
 
 
-def finish_scan(client, scan_id, token):
+def finish_scan(client, scan_id):
     from unittest.mock import patch
 
     import app.worker as worker
 
     with patch.object(worker, "run_sandbox_scan", _stub_sandbox_scan):
         worker.process_one(client.app.state.session_factory, client.app.state.scan_spool_dir)
-    response = client.get(f"/api/scans/{scan_id}", headers=auth(token))
-    return response
+    return client.get(f"/api/scans/{scan_id}")
 
 
 def test_home_and_health(client):
     assert client.get("/api/health").json() == {"status": "ok", "mode": "local-source-scan"}
-    assert "Find data-handling hotspots" in client.get("/").text
+    assert client.get("/").status_code == 404
 
 
-def test_register_login_me_and_logout(client):
-    data = register(client, "  Owner@Example.Test ")
+def test_register_login_me_and_logout_use_secure_cookies_and_csrf(client):
+    reg = client.post("/api/auth/register", json={"email": "  Owner@Example.Test ", "password": PASSWORD})
+    assert reg.status_code == 200
+    data = reg.json()
     assert data["user"]["email"] == "owner@example.test"
-    assert client.get("/api/auth/me", headers=auth(data["access_token"])).status_code == 200
+    assert "access_token" not in data
+
+    set_cookies = reg.headers.get_list("set-cookie")
+    session_cookie = next(item for item in set_cookies if item.startswith("dpdp_session="))
+    csrf_cookie = next(item for item in set_cookies if item.startswith("dpdp_csrf="))
+    assert "HttpOnly" in session_cookie
+    assert "Secure" in session_cookie
+    assert "SameSite=lax" in session_cookie
+    assert "HttpOnly" not in csrf_cookie
+    assert "Secure" in csrf_cookie
+    assert "SameSite=lax" in csrf_cookie
+
+    assert client.get("/api/auth/me").status_code == 200
+    assert client.post("/api/auth/logout").status_code == 403
+    assert client.post("/api/auth/logout", headers={"X-CSRF-Token": "wrong"}).status_code == 403
+
     login = client.post("/api/auth/login", json={"email": "OWNER@example.test", "password": PASSWORD})
     assert login.status_code == 200
-    assert client.post("/api/auth/logout", headers=auth(data["access_token"])).status_code == 200
-    assert client.get("/api/auth/me", headers=auth(data["access_token"])).status_code == 401
+    assert "access_token" not in login.json()
+    assert client.post("/api/auth/logout", headers=csrf_headers(client)).status_code == 200
+    assert client.get("/api/auth/me").status_code == 401
 
 
 def test_auth_rejects_duplicates_bad_password_and_short_password(client):
@@ -235,14 +253,14 @@ def test_expired_session_is_rejected(client):
     from sqlalchemy import select
     from app.db import Session
 
-    data = register(client)
+    register(client)
     factory = client.app.state.session_factory
     with factory() as db:
         session = db.scalar(select(Session))
         session.expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
         db.commit()
 
-    assert client.get("/api/auth/me", headers=auth(data["access_token"])).status_code == 401
+    assert client.get("/api/auth/me").status_code == 401
 
 
 def test_scan_requires_auth(client):
@@ -252,37 +270,119 @@ def test_scan_requires_auth(client):
 
 
 def test_scan_review_history_and_user_isolation(client):
-    owner = register(client)
+    register(client)
+    headers = csrf_headers(client)
     archive = make_zip({"src/profile.py": 'email = "private@example.test"\nlogger.info(email)\n'})
-    response = client.post("/api/scans", headers=auth(owner["access_token"]), files={"file": ("source.zip", archive)})
+    assert client.post("/api/scans", files={"file": ("source.zip", archive)}).status_code == 403
+    response = client.post("/api/scans", headers=headers, files={"file": ("source.zip", archive)})
     assert response.status_code == 202, response.text
     queued = response.json()
     assert queued["status"] == "queued"
-    scan = finish_scan(client, queued["id"], owner["access_token"]).json()
+    scan = finish_scan(client, queued["id"]).json()
     assert scan["status"] == "complete"
     assert scan["finding_count"] >= 2
+    assert scan["notice_count"] == 0
     assert "private@example.test" not in response.text
     finding_id = scan["findings"][0]["id"]
-    review = client.patch(f"/api/scans/{scan['id']}/findings", headers=auth(owner["access_token"]),
+    assert client.patch(f"/api/scans/{scan['id']}/findings",
+                        json={"finding_id": finding_id, "status": "confirmed", "note": "no csrf"}).status_code == 403
+    review = client.patch(f"/api/scans/{scan['id']}/findings", headers=headers,
                           json={"finding_id": finding_id, "status": "confirmed", "note": "Checked with app owner"})
     assert review.status_code == 200
     assert next(f for f in review.json()["findings"] if f["id"] == finding_id)["review_note"] == "Checked with app owner"
-    assert client.get("/api/scans", headers=auth(owner["access_token"])).json()[0]["id"] == scan["id"]
+    assert client.get("/api/scans").json()[0]["id"] == scan["id"]
 
-    other = register(client, "other@example.test")
-    assert client.get(f"/api/scans/{scan['id']}", headers=auth(other["access_token"])).status_code == 404
-    assert client.patch(f"/api/scans/{scan['id']}/findings", headers=auth(other["access_token"]),
-                        json={"finding_id": finding_id, "status": "confirmed", "note": "no"}).status_code == 404
-    assert client.delete(f"/api/scans/{scan['id']}", headers=auth(other["access_token"])).status_code == 404
-    assert client.delete(f"/api/scans/{scan['id']}", headers=auth(owner["access_token"])).status_code == 204
-    assert client.get(f"/api/scans/{scan['id']}", headers=auth(owner["access_token"])).status_code == 404
+    with TestClient(client.app, base_url="https://testserver") as other_client:
+        register(other_client, "other@example.test")
+        other_headers = csrf_headers(other_client)
+        assert other_client.get("/api/scans").json() == []
+        assert other_client.get(f"/api/scans/{scan['id']}").status_code == 404
+        assert other_client.patch(f"/api/scans/{scan['id']}/findings", headers=other_headers,
+                                  json={"finding_id": finding_id, "status": "confirmed", "note": "no"}).status_code == 404
+        assert other_client.delete(f"/api/scans/{scan['id']}", headers=other_headers).status_code == 404
+
+    assert client.delete(f"/api/scans/{scan['id']}").status_code == 403
+    assert client.delete(f"/api/scans/{scan['id']}", headers=headers).status_code == 204
+    assert client.get(f"/api/scans/{scan['id']}").status_code == 404
+
+
+def test_skipped_findings_are_reported_as_notices_not_findings(client):
+    from app.db import Scan
+
+    register(client)
+    headers = csrf_headers(client)
+    archive = make_zip({"src/profile.py": "email = value\n"})
+    queued = client.post("/api/scans", headers=headers, files={"file": ("source.zip", archive)}).json()
+    with client.app.state.session_factory() as db:
+        record = db.get(Scan, queued["id"])
+        record.status = "complete"
+        record.findings = [
+            {
+                "id": "personal_data_field:src/profile.py:1",
+                "rule": "personal_data_field",
+                "title": "Potential personal-data field",
+                "severity": "medium",
+                "file": "src/profile.py",
+                "line": 1,
+                "explanation": "Review this field.",
+                "status": "needs_review",
+            },
+            {
+                "id": "scanner_skipped_findings:summary:1",
+                "rule": "scanner_skipped_findings",
+                "title": "2 finding(s) skipped due to path length limit",
+                "severity": "low",
+                "file": "(scan-summary)",
+                "line": 1,
+                "explanation": "Skipped 2 finding(s) over path length limit.",
+                "status": "needs_review",
+            },
+        ]
+        db.commit()
+
+    detail = client.get(f"/api/scans/{queued['id']}").json()
+    assert detail["finding_count"] == 1
+    assert detail["notice_count"] == 1
+    assert len(detail["findings"]) == 1
+    assert len(detail["notices"]) == 1
+    assert detail["notices"][0]["rule"] == "scanner_skipped_findings"
+    listed = client.get("/api/scans").json()[0]
+    assert listed["finding_count"] == 1
+    assert listed["notice_count"] == 1
+    assert client.patch(
+        f"/api/scans/{queued['id']}/findings",
+        headers=headers,
+        json={"finding_id": "scanner_skipped_findings:summary:1", "status": "confirmed", "note": "nope"},
+    ).status_code == 404
+
+
+def test_scanner_unavailable_sets_waiting_flag_on_queued_scan(client):
+    from app.db import Scan
+
+    register(client)
+    headers = csrf_headers(client)
+    archive = make_zip({"src/profile.py": "email = value\n"})
+    queued = client.post("/api/scans", headers=headers, files={"file": ("source.zip", archive)}).json()
+    with client.app.state.session_factory() as db:
+        record = db.get(Scan, queued["id"])
+        record.status = "queued"
+        record.error = "Scanner is temporarily unavailable; waiting to retry."
+        db.commit()
+
+    detail = client.get(f"/api/scans/{queued['id']}").json()
+    assert detail["status"] == "queued"
+    assert detail["scanner_waiting"] is True
+    assert "temporarily unavailable" in detail["status_message"].lower()
+    assert detail["error"] is None
+    listed = client.get("/api/scans").json()[0]
+    assert listed["scanner_waiting"] is True
 
 
 def test_delete_scan_cancels_outbox_removes_upload_and_never_reuses_id(client):
     from app.db import Outbox
 
-    owner = register(client)
-    headers = auth(owner["access_token"])
+    register(client)
+    headers = csrf_headers(client)
     archive = make_zip({"src/profile.py": "email = value"})
     queued = client.post("/api/scans", headers=headers, files={"file": ("source.zip", archive)}).json()
     scan_id = queued["id"]
@@ -306,7 +406,7 @@ def test_outbox_event_is_bound_to_scan_user_and_upload(client):
     from app.db import Outbox
 
     owner = register(client)
-    queued = client.post("/api/scans", headers=auth(owner["access_token"]),
+    queued = client.post("/api/scans", headers=csrf_headers(client),
                          files={"file": ("source.zip", make_zip({"src/a.py": "email = value"}))}).json()
     with client.app.state.session_factory() as db:
         event = db.scalar(select(Outbox))
@@ -416,7 +516,7 @@ def test_delete_scan_while_worker_is_scanning_discards_results(client, monkeypat
     from app.db import Outbox
 
     owner = register(client)
-    headers = auth(owner["access_token"])
+    headers = csrf_headers(client)
     archive = make_zip({"src/profile.py": "email = value"})
     queued = client.post("/api/scans", headers=headers, files={"file": ("source.zip", archive)}).json()
     entered = threading.Event()
@@ -446,7 +546,7 @@ def test_delete_scan_while_worker_is_scanning_discards_results(client, monkeypat
 
 def test_scan_rejects_invalid_and_malicious_archives(client):
     owner = register(client)
-    headers = auth(owner["access_token"])
+    headers = csrf_headers(client)
     assert client.post("/api/scans", headers=headers, files={"file": ("source.txt", b"hello")}).status_code == 400
     assert client.post("/api/scans", headers=headers, files={"file": ("source.zip", b"not zip")}).status_code == 400
     traversal = make_zip({"../outside.py": "email = value"})
@@ -465,7 +565,7 @@ def test_scan_enforces_archive_entry_and_expanded_limits(client, monkeypatch):
     import app.main as main_module
 
     owner = register(client)
-    headers = auth(owner["access_token"])
+    headers = csrf_headers(client)
     monkeypatch.setattr(main_module, "MAX_ARCHIVE_FILES", 1)
     two_files = make_zip({"one.py": "email = value", "two.py": "phone = value"})
     assert client.post("/api/scans", headers=headers, files={"file": ("source.zip", two_files)}).status_code == 413
@@ -480,7 +580,7 @@ def test_scan_enforces_upload_byte_limit(client, monkeypatch):
 
     owner = register(client)
     monkeypatch.setattr(main_module, "MAX_UPLOAD_BYTES", 5)
-    assert client.post("/api/scans", headers=auth(owner["access_token"]),
+    assert client.post("/api/scans", headers=csrf_headers(client),
                        files={"file": ("source.zip", b"x" * 6)}).status_code == 413
 
 
@@ -496,7 +596,7 @@ def test_commit_failure_checks_new_session_before_upload_cleanup(client):
     event.listen(DbSession, "before_commit", fail_before_commit)
     try:
         with pytest.raises(RuntimeError, match="simulated commit failure"):
-            client.post("/api/scans", headers=auth(owner["access_token"]),
+            client.post("/api/scans", headers=csrf_headers(client),
                         files={"file": ("source.zip", archive)})
     finally:
         event.remove(DbSession, "before_commit", fail_before_commit)
@@ -519,7 +619,7 @@ def test_commit_that_raises_after_persisting_preserves_upload(client):
     event.listen(DbSession, "after_commit", fail_after_commit)
     try:
         with pytest.raises(RuntimeError, match="simulated lost commit acknowledgement"):
-            client.post("/api/scans", headers=auth(owner["access_token"]),
+            client.post("/api/scans", headers=csrf_headers(client),
                         files={"file": ("source.zip", archive)})
     finally:
         event.remove(DbSession, "after_commit", fail_after_commit)
@@ -543,7 +643,7 @@ def test_refresh_failure_after_commit_does_not_delete_upload(client, monkeypatch
 
     monkeypatch.setattr(DbSession, "refresh", fail_refresh)
     with pytest.raises(RuntimeError, match="simulated refresh failure"):
-        client.post("/api/scans", headers=auth(owner["access_token"]),
+        client.post("/api/scans", headers=csrf_headers(client),
                     files={"file": ("source.zip", archive)})
 
     with client.app.state.session_factory() as db:
@@ -557,12 +657,12 @@ def test_refresh_failure_after_commit_does_not_delete_upload(client, monkeypatch
 def test_review_validates_status_and_note_limit(client):
     owner = register(client)
     archive = make_zip({"src/profile.py": "email = value"})
-    queued = client.post("/api/scans", headers=auth(owner["access_token"]), files={"file": ("source.zip", archive)}).json()
-    scan = finish_scan(client, queued["id"], owner["access_token"]).json()
+    queued = client.post("/api/scans", headers=csrf_headers(client), files={"file": ("source.zip", archive)}).json()
+    scan = finish_scan(client, queued["id"]).json()
     finding_id = scan["findings"][0]["id"]
-    invalid = client.patch(f"/api/scans/{scan['id']}/findings", headers=auth(owner["access_token"]),
+    invalid = client.patch(f"/api/scans/{scan['id']}/findings", headers=csrf_headers(client),
                            json={"finding_id": finding_id, "status": "approved", "note": "x"})
     assert invalid.status_code == 422
-    too_long = client.patch(f"/api/scans/{scan['id']}/findings", headers=auth(owner["access_token"]),
+    too_long = client.patch(f"/api/scans/{scan['id']}/findings", headers=csrf_headers(client),
                             json={"finding_id": finding_id, "status": "confirmed", "note": "x" * 1001})
     assert too_long.status_code == 422

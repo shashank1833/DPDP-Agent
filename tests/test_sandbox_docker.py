@@ -284,16 +284,16 @@ def test_upload_under_umask_077_is_readable_by_real_container(tmp_path, scanner_
     old_umask = os.umask(0o077)
     try:
         app = create_app(f"sqlite:///{db_path}", scan_spool_dir=spool)
-        with TestClient(app) as client:
+        with TestClient(app, base_url="https://testserver") as client:
             reg = client.post(
                 "/api/auth/register",
                 json={"email": "umask@example.test", "password": "a-very-long-test-password"},
             )
             assert reg.status_code == 200
-            token = reg.json()["access_token"]
+            csrf = client.cookies.get("dpdp_csrf", "")
             resp = client.post(
                 "/api/scans",
-                headers={"Authorization": f"Bearer {token}"},
+                headers={"X-CSRF-Token": csrf},
                 files={"file": ("source.zip", buf.getvalue(), "application/zip")},
             )
             assert resp.status_code == 202
