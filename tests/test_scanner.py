@@ -55,3 +55,45 @@ def test_deletion_keyword_does_not_claim_a_deletion_path(tmp_path: Path) -> None
     finding = next(item for item in scan_directory(tmp_path) if item["rule"] == "deletion_signal")
 
     assert "does not prove" in finding["explanation"]
+
+
+def test_scan_skips_and_reports_findings_over_path_limit(tmp_path: Path) -> None:
+    class FakeStat:
+        st_size = 20
+
+    class FakeRelative:
+        def __init__(self, rel: str) -> None:
+            self._rel = rel
+
+        def as_posix(self) -> str:
+            return self._rel
+
+    class FakePath:
+        def __init__(self, rel: str) -> None:
+            self._rel = rel
+            self.suffix = ".py"
+            self.parts = tuple(rel.split("/"))
+
+        def is_symlink(self) -> bool:
+            return False
+
+        def is_file(self) -> bool:
+            return True
+
+        def stat(self) -> FakeStat:
+            return FakeStat()
+
+        def read_text(self, encoding: str = "utf-8", errors: str = "ignore") -> str:
+            return "email = value\n"
+
+        def relative_to(self, _root: Path) -> FakeRelative:
+            return FakeRelative(self._rel)
+
+    class FakeRoot:
+        def rglob(self, _pattern: str):
+            yield FakePath(("d/" * 550) + "deep.py")
+
+    findings = scan_directory(FakeRoot())
+    assert len(findings) == 1
+    assert findings[0]["rule"] == "scanner_skipped_findings"
+    assert "1 finding" in findings[0]["title"]

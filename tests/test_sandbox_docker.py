@@ -267,3 +267,65 @@ def test_cleanup_removes_leftover_sandbox_containers(scanner_image):
         assert not _container_exists(name)
     finally:
         subprocess.run(["docker", "rm", "-f", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def test_upload_under_umask_077_is_readable_by_real_container(tmp_path, scanner_image):
+    from fastapi.testclient import TestClient
+
+    from app.db import Outbox
+    from app.main import create_app
+
+    spool = tmp_path / "spool"
+    db_path = tmp_path / "api.db"
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("src/app.py", "email = user_input\n")
+
+    old_umask = os.umask(0o077)
+    try:
+        app = create_app(f"sqlite:///{db_path}", scan_spool_dir=spool)
+        with TestClient(app) as client:
+            reg = client.post(
+                "/api/auth/register",
+                json={"email": "umask@example.test", "password": "a-very-long-test-password"},
+            )
+            assert reg.status_code == 200
+            token = reg.json()["access_token"]
+            resp = client.post(
+                "/api/scans",
+                headers={"Authorization": f"Bearer {token}"},
+                files={"file": ("source.zip", buf.getvalue(), "application/zip")},
+            )
+            assert resp.status_code == 202
+            with app.state.session_factory() as db:
+                event = db.query(Outbox).one()
+                upload_id = event.upload_id
+    finally:
+        os.umask(old_umask)
+
+    zip_path = spool / f"{upload_id}.zip"
+    if os.name == "posix":
+        assert stat.S_IMODE(spool.stat().st_mode) == 0o700
+        assert stat.S_IMODE(zip_path.stat().st_mode) == 0o644
+
+    cfg = sandbox.SandboxConfig(image=scanner_image, timeout_seconds=30)
+    findings = sandbox.run_sandbox_scan(spool, upload_id, config=cfg)
+    assert any(item["rule"] == "personal_data_field" for item in findings)
+
+
+def test_real_container_handles_long_file_paths_without_failing(tmp_path, scanner_image):
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    ok_long = ("a/" * 220) + "ok.py"       # ~445 chars (>400, <=1024)
+    too_long = ("b/" * 540) + "too.py"     # ~1086 chars (>1024)
+    upload_id = _write_zip(
+        spool,
+        [
+            (ok_long, b"email = value\n", None),
+            (too_long, b"email = value\n", None),
+        ],
+    )
+    cfg = sandbox.SandboxConfig(image=scanner_image, timeout_seconds=30)
+    findings = sandbox.run_sandbox_scan(spool, upload_id, config=cfg)
+    assert any(item["rule"] == "personal_data_field" and item["file"] == ok_long for item in findings)
+    assert any(item["rule"] == "scanner_skipped_findings" for item in findings)

@@ -16,6 +16,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from .scanner import MAX_FILE_PATH_LENGTH, MAX_FINDING_ID_LENGTH, MAX_FINDINGS
+
 EXIT_PERMANENT_ERROR = 10
 DEFAULT_IMAGE = "dpdp-scanner:latest"
 DEFAULT_CPUS = "1"
@@ -49,11 +51,11 @@ class SandboxAbortedError(Exception):
 class FindingSchema(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    id: str = Field(min_length=1, max_length=500)
+    id: str = Field(min_length=1, max_length=MAX_FINDING_ID_LENGTH)
     rule: str = Field(min_length=1, max_length=100)
     title: str = Field(min_length=1, max_length=200)
     severity: Literal["low", "medium", "high"]
-    file: str = Field(min_length=1, max_length=400)
+    file: str = Field(min_length=1, max_length=MAX_FILE_PATH_LENGTH)
     line: int = Field(ge=1, le=10_000_000)
     explanation: str = Field(min_length=1, max_length=1000)
     status: Literal["needs_review"] = "needs_review"
@@ -62,7 +64,7 @@ class FindingSchema(BaseModel):
 class SandboxOutputSchema(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    findings: list[FindingSchema] = Field(max_length=2000)
+    findings: list[FindingSchema] = Field(max_length=MAX_FINDINGS)
 
 
 @dataclass(frozen=True)
@@ -123,6 +125,7 @@ def _build_docker_run_command(
     command = [
         config.docker_bin,
         "run",
+        "--pull=never",
         "--rm",
         "--name", container_name,
         "--label", "dpdp.sandbox=true",

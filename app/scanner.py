@@ -10,6 +10,9 @@ SOURCE_SUFFIXES = {
     ".php", ".sql", ".html", ".json", ".yaml", ".yml",
 }
 MAX_FILE_BYTES = 1_000_000
+MAX_FILE_PATH_LENGTH = 1024
+MAX_FINDING_ID_LENGTH = 1200
+MAX_FINDINGS = 2000
 
 RULES = [
     ("personal_data_field", "Potential personal-data field", "medium",
@@ -36,10 +39,30 @@ RULES = [
 ]
 
 
+def _skipped_summary(skipped_count: int) -> dict[str, object]:
+    return {
+        "id": "scanner_skipped_findings:summary:1",
+        "rule": "scanner_skipped_findings",
+        "title": f"{skipped_count} finding(s) skipped due to path length limit",
+        "severity": "low",
+        "file": "(scan-summary)",
+        "line": 1,
+        "explanation": (
+            f"Skipped {skipped_count} finding(s) whose relative path exceeded "
+            f"{MAX_FILE_PATH_LENGTH} characters or finding ID exceeded {MAX_FINDING_ID_LENGTH} characters."
+        ),
+        "status": "needs_review",
+    }
+
+
 def scan_directory(root: Path) -> list[dict[str, object]]:
     """Scan eligible text files, reporting line and rule without copying source text."""
     findings: list[dict[str, object]] = []
+    skipped = 0
+    limit_reached = False
     for path in root.rglob("*"):
+        if limit_reached:
+            break
         if path.is_symlink() or not path.is_file() or path.suffix.lower() not in SOURCE_SUFFIXES:
             continue
         if any(part in {".git", "node_modules", ".venv", "venv", "dist", "build"} for part in path.parts):
@@ -50,19 +73,32 @@ def scan_directory(root: Path) -> list[dict[str, object]]:
             lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
         except OSError:
             continue
+        rel_path = path.relative_to(root).as_posix()
         for line_number, line in enumerate(lines, 1):
+            if limit_reached:
+                break
             for rule_id, title, severity, pattern, explanation in RULES:
                 if pattern.search(line):
+                    finding_id = f"{rule_id}:{rel_path}:{line_number}"
+                    if len(rel_path) > MAX_FILE_PATH_LENGTH or len(finding_id) > MAX_FINDING_ID_LENGTH:
+                        skipped += 1
+                        continue
                     findings.append({
-                        "id": f"{rule_id}:{path.relative_to(root).as_posix()}:{line_number}",
+                        "id": finding_id,
                         "rule": rule_id,
                         "title": title,
                         "severity": severity,
-                        "file": path.relative_to(root).as_posix(),
+                        "file": rel_path,
                         "line": line_number,
                         "explanation": explanation,
                         "status": "needs_review",
                     })
-                    if len(findings) >= 2000:
-                        return findings
+                    if len(findings) >= MAX_FINDINGS:
+                        limit_reached = True
+                        break
+    if skipped > 0:
+        if len(findings) >= MAX_FINDINGS:
+            findings[-1] = _skipped_summary(skipped)
+        else:
+            findings.append(_skipped_summary(skipped))
     return findings

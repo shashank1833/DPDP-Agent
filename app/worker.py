@@ -12,13 +12,14 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from sqlalchemy import and_, or_, select, update
+from sqlalchemy import and_, case, or_, select, update
 from sqlalchemy.orm import sessionmaker
 
 from .db import Outbox, Scan, make_engine, make_session_factory
 from .sandbox import (
     PermanentScanError,
     SandboxAbortedError,
+    SandboxUnavailableError,
     cleanup_stale_containers,
     load_sandbox_config,
     run_sandbox_scan,
@@ -28,8 +29,10 @@ MAX_ATTEMPTS = 4  # initial attempt plus up to three retries
 LEASE_SECONDS = float(os.getenv("DPDP_WORKER_LEASE_SECONDS", "30"))
 HEARTBEAT_SECONDS = float(os.getenv("DPDP_WORKER_HEARTBEAT_SECONDS", "10"))
 RETRY_BACKOFF_SECONDS = (1, 5, 15)
+SANDBOX_UNAVAILABLE_BACKOFF_SECONDS = (5, 15, 60, 300)
 DEAD_UPLOAD_RETENTION = timedelta(days=7)
 ORPHAN_UPLOAD_RETENTION = timedelta(hours=24)
+_unavailable_streaks: dict[int, int] = {}
 logger = logging.getLogger(__name__)
 
 
@@ -212,11 +215,53 @@ def _finish_success(factory: sessionmaker, claim: Claim, findings: list[dict]) -
             db.commit()
             return False
         db.commit()
+        _unavailable_streaks.pop(claim.event_id, None)
         return True
 
 
 def _finish_failure(factory: sessionmaker, claim: Claim, error: Exception) -> tuple[bool, bool]:
-    """Retry temporary errors up to three times after the initial attempt."""
+    """Retry temporary errors up to three times; keep sandbox outages queued without using attempts."""
+    if isinstance(error, SandboxUnavailableError):
+        now = _utcnow()
+        streak = _unavailable_streaks.get(claim.event_id, 0) + 1
+        _unavailable_streaks[claim.event_id] = streak
+        delay = SANDBOX_UNAVAILABLE_BACKOFF_SECONDS[min(streak - 1, len(SANDBOX_UNAVAILABLE_BACKOFF_SECONDS) - 1)]
+        logger.warning(
+            "sandbox unavailable; keeping scan queued without consuming attempt "
+            "(event_id=%s scan_id=%s backoff_seconds=%s reason=%s)",
+            claim.event_id, claim.scan_id, delay, str(error)[:200],
+        )
+        with factory() as db:
+            result = db.execute(
+                update(Outbox)
+                .where(*_claim_conditions(claim))
+                .values(
+                    status="pending",
+                    available_at=now + timedelta(seconds=delay),
+                    claim_token=None,
+                    lease_expires_at=None,
+                    attempts=case((Outbox.attempts > 0, Outbox.attempts - 1), else_=0),
+                )
+            )
+            if result.rowcount != 1:
+                db.rollback()
+                return False, False
+            scan_result = db.execute(
+                update(Scan).where(Scan.id == claim.scan_id, Scan.user_id == claim.user_id).values(
+                    status="queued", error=None
+                )
+            )
+            if scan_result.rowcount != 1:
+                db.execute(
+                    update(Outbox).where(Outbox.id == claim.event_id, Outbox.status == "pending")
+                    .values(status="cancelled", processed_at=now, finished_at=now)
+                )
+                db.commit()
+                return False, False
+            db.commit()
+            return True, False
+
+    _unavailable_streaks.pop(claim.event_id, None)
     permanent = isinstance(error, PermanentScanError)
     terminal = permanent or claim.attempt >= MAX_ATTEMPTS
     now = _utcnow()

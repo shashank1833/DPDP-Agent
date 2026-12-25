@@ -250,7 +250,7 @@ def test_worker_killed_mid_scan_is_reclaimed_after_lease_expires(worker_env, mon
     assert not upload_path.exists()
 
 
-def test_docker_unavailable_is_retryable_and_never_scans_on_host(worker_env, monkeypatch):
+def test_docker_unavailable_is_retryable_and_never_scans_on_host(worker_env, monkeypatch, caplog):
     factory, spool, user_id = worker_env
     scan_id, event_id, upload_path = queue_scan(factory, spool, user_id)
     host_called = []
@@ -260,12 +260,45 @@ def test_docker_unavailable_is_retryable_and_never_scans_on_host(worker_env, mon
     monkeypatch.setattr(scanner, "scan_directory", lambda root: host_called.append(1) or [])
     monkeypatch.setenv("DPDP_DOCKER_BIN", "nonexistent-docker-binary-for-dpdp-test")
 
-    assert worker.process_one(factory, spool) is True
+    with caplog.at_level(logging.WARNING, logger="app.worker"):
+        assert worker.process_one(factory, spool) is True
     assert host_called == []
     assert event_for(factory, event_id).status == "pending"
-    assert event_for(factory, event_id).attempts == 1
+    assert event_for(factory, event_id).attempts == 0
     assert scan_for(factory, scan_id).status == "queued"
     assert upload_path.exists()
+    assert "sandbox unavailable" in caplog.text.lower()
+
+
+def test_docker_unavailable_backs_off_up_to_five_minutes_without_exhausting_attempts(worker_env, monkeypatch, caplog):
+    factory, spool, user_id = worker_env
+    scan_id, event_id, _ = queue_scan(factory, spool, user_id)
+    clock = [datetime.now(timezone.utc)]
+    monkeypatch.setattr(worker, "_utcnow", lambda: clock[0])
+    monkeypatch.setattr(
+        worker,
+        "run_sandbox_scan",
+        lambda *a, **kw: (_ for _ in ()).throw(sandbox.SandboxUnavailableError("docker daemon down")),
+    )
+
+    observed_delays = []
+    with caplog.at_level(logging.WARNING, logger="app.worker"):
+        for _ in range(6):
+            before = clock[0]
+            assert worker.process_one(factory, spool) is True
+            event = event_for(factory, event_id)
+            assert event.status == "pending"
+            assert event.attempts == 0
+            assert scan_for(factory, scan_id).status == "queued"
+            delay = (worker._aware_utc(event.available_at) - before).total_seconds()
+            observed_delays.append(delay)
+            clock[0] = worker._aware_utc(event.available_at) + timedelta(seconds=1)
+
+    assert observed_delays[0] >= 1
+    assert observed_delays[-1] == 300
+    assert max(observed_delays) <= 300
+    assert observed_delays == sorted(observed_delays)
+    assert "sandbox unavailable" in caplog.text.lower()
 
 
 def test_permanent_sandbox_error_fails_immediately_without_retry(worker_env, monkeypatch):
@@ -294,7 +327,7 @@ def test_temporary_failure_retries_then_succeeds(worker_env, monkeypatch):
     def fail_once(spool_dir, upload_id, *, abort=None, config=None):
         calls.append(1)
         if len(calls) == 1:
-            raise sandbox.SandboxUnavailableError("temporary Docker outage")
+            raise sandbox.SandboxExecutionError("temporary scanner failure")
         return [{"id": "retried"}]
 
     monkeypatch.setattr(worker, "run_sandbox_scan", fail_once)
@@ -331,7 +364,7 @@ def test_temporary_failure_becomes_dead_after_three_retries(worker_env, monkeypa
     monkeypatch.setattr(
         worker,
         "run_sandbox_scan",
-        lambda *a, **kw: (_ for _ in ()).throw(sandbox.SandboxUnavailableError("transient")),
+        lambda *a, **kw: (_ for _ in ()).throw(sandbox.SandboxExecutionError("transient")),
     )
 
     for backoff in (0, 2, 6, 16):
@@ -406,6 +439,7 @@ def test_docker_command_hardens_isolation_and_mounts_only_zip(tmp_path):
     joined = " ".join(cmd)
 
     for required in (
+        "--pull=never",
         "--network=none",
         "--user=65534:65534",
         "--read-only",
@@ -445,6 +479,28 @@ def test_validate_sandbox_output_rejects_untrusted_payloads(payload):
 def test_validate_sandbox_output_rejects_oversized_output():
     with pytest.raises(sandbox.SandboxExecutionError, match="size"):
         sandbox.validate_sandbox_output(b'{"findings":[]}', 5)
+
+
+def test_validate_sandbox_output_accepts_long_file_path_up_to_limit():
+    import json
+
+    long_file = ("a/" * 500) + "file.py"
+    assert 400 < len(long_file) <= 1024
+    finding_id = f"personal_data_field:{long_file}:1"
+    payload = json.dumps({
+        "findings": [{
+            "id": finding_id,
+            "rule": "personal_data_field",
+            "title": "Potential personal-data field",
+            "severity": "medium",
+            "file": long_file,
+            "line": 1,
+            "explanation": "Review this field.",
+            "status": "needs_review",
+        }]
+    }).encode("utf-8")
+    validated = sandbox.validate_sandbox_output(payload, 1024 * 1024)
+    assert validated[0]["file"] == long_file
 
 
 def test_validate_upload_path_rejects_bad_id_and_symlink(tmp_path):

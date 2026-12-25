@@ -266,7 +266,8 @@ def create_app(database_url: str | None = None, scan_spool_dir: str | Path | Non
         Base.metadata.create_all(engine)
         upgrade_scan_ids(engine)
         upgrade_outbox_schema(engine)
-        spool_dir.mkdir(parents=True, exist_ok=True)
+        spool_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(spool_dir, 0o700)
         application.state.scan_spool_dir = spool_dir
 
         def purge_stale_rows() -> None:
@@ -412,6 +413,7 @@ def create_app(database_url: str | None = None, scan_spool_dir: str | Path | Non
         upload_id = uuid.uuid4().hex
         upload_path = spool_dir / f"{upload_id}.zip"
         upload_path.write_bytes(payload)
+        os.chmod(upload_path, 0o644)
         try:
             record = Scan(user_id=user.id, filename=filename[:255], status="queued", findings=[])
             db.add(record)

@@ -15,11 +15,14 @@ pip install -r requirements.txt
 uvicorn app.main:app --host 127.0.0.1 --port 8001
 ```
 
-In a second PowerShell window, start the local scan worker:
+In a second PowerShell window, build the scanner sandbox image and start the local scan worker:
 
 ```powershell
+docker build -f Dockerfile.scanner -t dpdp-scanner:latest .
 python -m app.worker
 ```
+
+The worker runs each scan inside a fresh container using `--pull=never`, so build the image locally before starting the worker (or point `DPDP_SCANNER_IMAGE` at a pre-built local tag). If Docker or the image is unavailable, the worker never falls back to host scanning; it keeps the scan queued without consuming scan attempts and backs off up to 5 minutes.
 
 In a third PowerShell window:
 
