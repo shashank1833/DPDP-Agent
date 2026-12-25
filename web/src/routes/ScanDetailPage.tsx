@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, Navigate, useNavigate, useParams } from "react-router-dom";
 import { AppShell } from "../components/AppShell";
+import { ConfirmDeleteDialog } from "../components/ConfirmDeleteDialog";
 import {
   ApiError,
   deleteScan,
@@ -10,6 +11,7 @@ import {
   getScan,
   reviewFinding,
   type Finding,
+  type ScanDetail,
 } from "../lib/api";
 
 const ACTIVE_STATUSES = new Set(["queued", "fetching", "scanning"]);
@@ -18,6 +20,29 @@ function severityTone(severity: Finding["severity"]): string {
   if (severity === "high") return "status-danger";
   if (severity === "medium") return "status-warning";
   return "status-info";
+}
+
+function downloadJsonReport(scan: ScanDetail): void {
+  const report = {
+    scan_id: scan.id,
+    filename: scan.filename,
+    status: scan.status,
+    exported_at: new Date().toISOString(),
+    finding_count: scan.finding_count,
+    notice_count: scan.notice_count,
+    findings: scan.findings,
+    notices: scan.notices,
+    disclaimer: `DPDP Fixer gives practical help, not legal advice. It does not certify compliance. ${scan.notice}`,
+  };
+  const blob = new Blob([JSON.stringify(report, null, 2)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `dpdp-scan-${scan.id}-report.json`;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
 }
 
 function FindingCard({
@@ -125,6 +150,8 @@ export function ScanDetailPage() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const [filter, setFilter] = useState<"all" | Finding["status"]>("all");
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   const meQuery = useQuery({ queryKey: ["me"], queryFn: getMe, retry: false });
 
@@ -144,8 +171,13 @@ export function ScanDetailPage() {
   const deleteMutation = useMutation({
     mutationFn: () => deleteScan(scanId),
     onSuccess: () => {
+      setConfirmDeleteOpen(false);
+      setDeleteError(null);
       queryClient.invalidateQueries({ queryKey: ["scans"] });
       navigate("/scans");
+    },
+    onError: (err) => {
+      setDeleteError(formatApiError(err, "Could not delete scan."));
     },
   });
 
@@ -185,14 +217,29 @@ export function ScanDetailPage() {
           <Link className="focus-ring text-sm underline" to="/scans">
             ← Back to scans
           </Link>
-          <button
-            type="button"
-            className="button button-secondary min-h-[38px] px-3 py-1 text-sm text-danger"
-            disabled={deleteMutation.isPending}
-            onClick={() => deleteMutation.mutate()}
-          >
-            {deleteMutation.isPending ? "Deleting…" : "Delete scan"}
-          </button>
+          <div className="flex flex-wrap gap-2">
+            {scan && scan.status === "complete" ? (
+              <button
+                type="button"
+                className="button button-secondary min-h-[38px] px-3 py-1 text-sm"
+                onClick={() => downloadJsonReport(scan)}
+              >
+                Download report
+              </button>
+            ) : null}
+            {scan ? (
+              <button
+                type="button"
+                className="button button-secondary min-h-[38px] px-3 py-1 text-sm text-danger"
+                onClick={() => {
+                  setDeleteError(null);
+                  setConfirmDeleteOpen(true);
+                }}
+              >
+                Delete scan
+              </button>
+            ) : null}
+          </div>
         </div>
 
         {scanQuery.isLoading ? (
@@ -317,6 +364,18 @@ export function ScanDetailPage() {
           </>
         ) : null}
       </div>
+
+      <ConfirmDeleteDialog
+        open={confirmDeleteOpen}
+        filename={scan?.filename || ""}
+        isDeleting={deleteMutation.isPending}
+        error={deleteError}
+        onCancel={() => {
+          setConfirmDeleteOpen(false);
+          setDeleteError(null);
+        }}
+        onConfirm={() => deleteMutation.mutate()}
+      />
     </AppShell>
   );
 }

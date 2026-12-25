@@ -2,6 +2,7 @@ import { useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, Navigate } from "react-router-dom";
 import { AppShell } from "../components/AppShell";
+import { ConfirmDeleteDialog } from "../components/ConfirmDeleteDialog";
 import {
   ApiError,
   deleteScan,
@@ -31,6 +32,8 @@ export function ScansPage() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<ScanSummary | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   const meQuery = useQuery({
     queryKey: ["me"],
@@ -70,7 +73,12 @@ export function ScansPage() {
   const deleteMutation = useMutation({
     mutationFn: deleteScan,
     onSuccess: () => {
+      setPendingDelete(null);
+      setDeleteError(null);
       queryClient.invalidateQueries({ queryKey: ["scans"] });
+    },
+    onError: (err) => {
+      setDeleteError(formatApiError(err, "Could not delete scan."));
     },
   });
 
@@ -212,8 +220,10 @@ export function ScansPage() {
                             type="button"
                             className="button button-ghost focus-ring min-h-[36px] px-3 py-1 text-sm text-danger"
                             aria-label={`Delete scan ${scan.filename}`}
-                            disabled={deleteMutation.isPending}
-                            onClick={() => deleteMutation.mutate(scan.id)}
+                            onClick={() => {
+                              setDeleteError(null);
+                              setPendingDelete(scan);
+                            }}
                           >
                             Delete
                           </button>
@@ -227,6 +237,22 @@ export function ScansPage() {
           )}
         </section>
       </div>
+
+      <ConfirmDeleteDialog
+        open={Boolean(pendingDelete)}
+        filename={pendingDelete?.filename || ""}
+        isDeleting={deleteMutation.isPending}
+        error={deleteError}
+        onCancel={() => {
+          setPendingDelete(null);
+          setDeleteError(null);
+        }}
+        onConfirm={() => {
+          if (pendingDelete) {
+            deleteMutation.mutate(pendingDelete.id);
+          }
+        }}
+      />
     </AppShell>
   );
 }

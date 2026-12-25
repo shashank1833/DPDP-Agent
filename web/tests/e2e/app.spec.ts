@@ -161,6 +161,59 @@ test("full auth, upload, waiting state, notice, review, XSS safety, a11y, and 36
   await page.setViewportSize({ width: 360, height: 800 });
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
   expect(overflow).toBeLessThanOrEqual(1);
+
+  // Restore desktop viewport and verify JSON report download contents.
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const [download] = await Promise.all([
+    page.waitForEvent("download"),
+    page.getByRole("button", { name: "Download report" }).click(),
+  ]);
+  expect(download.suggestedFilename()).toMatch(/^dpdp-scan-\d+-report\.json$/);
+  const downloadPath = await download.path();
+  expect(downloadPath).toBeTruthy();
+  const fs = await import("node:fs/promises");
+  const report = JSON.parse(await fs.readFile(downloadPath!, "utf8"));
+  expect(report.filename).toBe(xssName);
+  expect(report.status).toBe("complete");
+  expect(report.finding_count).toBe(1);
+  expect(report.notice_count).toBe(1);
+  expect(report.findings).toHaveLength(1);
+  expect(report.findings[0].status).toBe("confirmed");
+  expect(report.findings[0].review_note).toBe("Verified with app team");
+  expect(report.notices).toHaveLength(1);
+  expect(report.notices[0].rule).toBe("scanner_skipped_findings");
+  expect(Number.isNaN(Date.parse(report.exported_at))).toBe(false);
+  expect(report.disclaimer).toMatch(/not legal advice/i);
+  expect(report.disclaimer).toMatch(/does not certify compliance/i);
+
+  // Verify accessible delete confirmation dialog: Escape and Cancel keep the scan.
+  await page.getByRole("button", { name: "Delete scan" }).click();
+  const detailDialog = page.getByRole("dialog", { name: new RegExp(xssName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")) });
+  await expect(detailDialog).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(detailDialog).toBeHidden();
+  await expect(page.getByRole("heading", { level: 1 })).toHaveText(xssName);
+
+  await page.getByRole("button", { name: "Delete scan" }).click();
+  await expect(detailDialog).toBeVisible();
+  await detailDialog.getByRole("button", { name: "Cancel" }).click();
+  await expect(detailDialog).toBeHidden();
+  await expect(page.getByRole("heading", { level: 1 })).toHaveText(xssName);
+
+  // Go back to scan list and test cancel + confirm delete from the list page.
+  await page.getByRole("link", { name: /Back to scans/i }).click();
+  await expect(page).toHaveURL(/\/scans$/);
+  await page.getByRole("button", { name: "Delete scan waiting-repo.zip" }).click();
+  const listDialog = page.getByRole("dialog", { name: /waiting-repo\.zip/ });
+  await expect(listDialog).toBeVisible();
+  await listDialog.getByRole("button", { name: "Cancel" }).click();
+  await expect(listDialog).toBeHidden();
+  await expect(page.getByRole("link", { name: "waiting-repo.zip" })).toBeVisible();
+
+  await page.getByRole("button", { name: "Delete scan waiting-repo.zip" }).click();
+  await expect(listDialog).toBeVisible();
+  await listDialog.getByRole("button", { name: "Delete scan" }).click();
+  await expect(page.getByRole("link", { name: "waiting-repo.zip" })).toBeHidden();
 });
 
 test("second user cannot list, view, review, or delete another user's scan", async ({ browser }) => {
