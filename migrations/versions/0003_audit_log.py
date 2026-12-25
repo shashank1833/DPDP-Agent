@@ -54,7 +54,7 @@ def _check_mysql_trigger_privileges(bind) -> None:
 
     log_bin = bind.exec_driver_sql("SELECT @@log_bin").scalar()
     trust_creators = bind.exec_driver_sql("SELECT @@log_bin_trust_function_creators").scalar()
-    has_super = has_all_global or "SUPER" in grants_upper or "SYSTEM_VARIABLES_ADMIN" in grants_upper
+    has_super = has_all_global or "SUPER" in grants_upper
     if int(log_bin or 0) == 1 and int(trust_creators or 0) == 0 and not has_super:
         raise RuntimeError(
             "MySQL migration aborted before changing the schema: binary logging is enabled with "

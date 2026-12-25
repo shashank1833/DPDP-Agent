@@ -16,6 +16,15 @@ from sqlalchemy import and_, case, or_, select, update
 from sqlalchemy.orm import sessionmaker
 
 from .db import Outbox, Scan, make_engine, make_session_factory, verify_schema_at_head
+from .github_client import (
+    GitHubAccessError,
+    GitHubArchiveTooLargeError,
+    GitHubConfigError,
+    GitHubUnavailableError,
+    create_installation_token,
+    download_repository_zipball,
+    load_github_config,
+)
 from .sandbox import (
     PermanentScanError,
     SandboxAbortedError,
@@ -220,16 +229,22 @@ def _finish_success(factory: sessionmaker, claim: Claim, findings: list[dict]) -
 
 
 def _finish_failure(factory: sessionmaker, claim: Claim, error: Exception) -> tuple[bool, bool]:
-    """Retry temporary errors up to three times; keep sandbox outages queued without using attempts."""
-    if isinstance(error, SandboxUnavailableError):
+    """Retry temporary errors up to three times; keep sandbox/GitHub outages queued without using attempts."""
+    if isinstance(error, (SandboxUnavailableError, GitHubUnavailableError, GitHubConfigError)):
         now = _utcnow()
         streak = _unavailable_streaks.get(claim.event_id, 0) + 1
         _unavailable_streaks[claim.event_id] = streak
         delay = SANDBOX_UNAVAILABLE_BACKOFF_SECONDS[min(streak - 1, len(SANDBOX_UNAVAILABLE_BACKOFF_SECONDS) - 1)]
+        waiting_message = (
+            "GitHub is temporarily unavailable or rate-limited; waiting to retry."
+            if isinstance(error, (GitHubUnavailableError, GitHubConfigError))
+            else "Scanner is temporarily unavailable; waiting to retry."
+        )
+        label = "github" if isinstance(error, (GitHubUnavailableError, GitHubConfigError)) else "sandbox"
         logger.warning(
-            "sandbox unavailable; keeping scan queued without consuming attempt "
+            "%s unavailable; keeping scan queued without consuming attempt "
             "(event_id=%s scan_id=%s backoff_seconds=%s reason=%s)",
-            claim.event_id, claim.scan_id, delay, str(error)[:200],
+            label, claim.event_id, claim.scan_id, delay, str(error)[:200],
         )
         with factory() as db:
             result = db.execute(
@@ -249,7 +264,7 @@ def _finish_failure(factory: sessionmaker, claim: Claim, error: Exception) -> tu
             scan_result = db.execute(
                 update(Scan).where(Scan.id == claim.scan_id, Scan.user_id == claim.user_id).values(
                     status="queued",
-                    error="Scanner is temporarily unavailable; waiting to retry.",
+                    error=waiting_message,
                 )
             )
             if scan_result.rowcount != 1:
@@ -335,17 +350,39 @@ def _scan_claim(
             claim.payload.get("upload_id") != upload_id or not isinstance(upload_id, str) or
             len(upload_id) != 32 or any(ch not in "0123456789abcdef" for ch in upload_id)):
         raise PermanentScanError("Scan upload reference is invalid.")
+
+    is_github_source = claim.event_type == "repo_scan.requested"
     upload_path = spool_dir / f"{upload_id}.zip"
-    if not upload_path.is_file():
+
+    if not is_github_source and not upload_path.is_file():
         raise PermanentScanError("The scan upload is missing.")
     if not _set_scan_status(factory, claim, "fetching"):
         _remove_if_cancelled(factory, spool_dir, claim)
         return
+
+    if is_github_source:
+        installation_id = claim.payload.get("installation_id")
+        full_name = claim.payload.get("full_name")
+        commit_sha = claim.payload.get("commit_sha")
+        if not isinstance(installation_id, int) or not isinstance(full_name, str) or not isinstance(commit_sha, str):
+            raise PermanentScanError("GitHub scan reference is invalid.")
+        cfg = load_github_config()
+        try:
+            # Keep the short-lived installation token strictly in memory; never pass it to the container.
+            token = create_installation_token(installation_id, cfg)
+            spool_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            download_repository_zipball(token, full_name, commit_sha, upload_path, cfg)
+        except (GitHubAccessError, GitHubArchiveTooLargeError) as exc:
+            raise PermanentScanError(str(exc)) from exc
+
     if not _set_scan_status(factory, claim, "scanning"):
         _remove_if_cancelled(factory, spool_dir, claim)
         return
 
-    findings = run_sandbox_scan(spool_dir, upload_id, abort=abort)
+    if is_github_source:
+        findings = run_sandbox_scan(spool_dir, upload_id, abort=abort, github_archive=True)
+    else:
+        findings = run_sandbox_scan(spool_dir, upload_id, abort=abort)
     if abort is not None and abort.is_set():
         return
 
@@ -373,7 +410,7 @@ def process_one(factory: sessionmaker, spool_dir: Path) -> bool:
     heartbeat.start()
     terminal = False
     try:
-        if claim.event_type != "scan.requested":
+        if claim.event_type not in ("scan.requested", "repo_scan.requested"):
             raise PermanentScanError("Unsupported outbox event type.")
         _scan_claim(factory, spool_dir, claim, abort=lost)
     except SandboxAbortedError:

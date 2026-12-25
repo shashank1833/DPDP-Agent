@@ -37,7 +37,7 @@ def _emit_error(message: str, exit_code: int) -> int:
     return exit_code
 
 
-def _validate_member(item: zipfile.ZipInfo) -> PurePosixPath:
+def _validate_member(item: zipfile.ZipInfo, *, allow_symlinks: bool = False) -> tuple[PurePosixPath, bool]:
     raw_name = item.filename
     if "\x00" in raw_name:
         raise ArchiveValidationError("ZIP contains an unsafe file path or link.")
@@ -45,29 +45,62 @@ def _validate_member(item: zipfile.ZipInfo) -> PurePosixPath:
     relative = PurePosixPath(normalized)
     mode = item.external_attr >> 16
     file_type = stat.S_IFMT(mode)
-    if stat.S_ISLNK(mode):
+    is_symlink = stat.S_ISLNK(mode)
+    if is_symlink:
+        if allow_symlinks:
+            return relative, True
         raise ArchiveValidationError("ZIP contains a symbolic link.")
     if file_type not in (0, stat.S_IFREG, stat.S_IFDIR):
         raise ArchiveValidationError("ZIP contains a special file entry.")
     if (relative.is_absolute() or ".." in relative.parts or not relative.parts or
             any(part.endswith(":") for part in relative.parts)):
         raise ArchiveValidationError("ZIP contains an unsafe file path or link.")
-    return relative
+    return relative, False
 
 
-def extract_zip_safely(zip_path: Path, destination_root: Path) -> None:
-    """Extract a ZIP archive while enforcing limits on actual decompressed bytes."""
+def _detect_single_top_level_prefix(members: list[zipfile.ZipInfo]) -> str | None:
+    roots: set[str] = set()
+    for item in members:
+        parts = PurePosixPath(item.filename.replace("\\", "/")).parts
+        if not parts:
+            return None
+        roots.add(parts[0])
+        if len(roots) > 1:
+            return None
+    return next(iter(roots)) if len(roots) == 1 else None
+
+
+def extract_zip_safely(
+    zip_path: Path,
+    destination_root: Path,
+    *,
+    github_archive: bool = False,
+) -> int:
+    """Extract a ZIP archive while enforcing limits on actual decompressed bytes.
+
+    Returns the number of skipped symlinks (only non-zero when github_archive=True).
+    """
     root_resolved = destination_root.resolve()
     expanded = 0
+    skipped_symlinks = 0
     try:
         with zipfile.ZipFile(zip_path) as archive:
             members = archive.infolist()
             if len(members) > MAX_ARCHIVE_FILES:
                 raise ArchiveValidationError(f"ZIP contains more than {MAX_ARCHIVE_FILES} entries.")
+            strip_prefix = _detect_single_top_level_prefix(members) if github_archive else None
             for item in members:
-                relative = _validate_member(item)
+                relative, is_symlink = _validate_member(item, allow_symlinks=github_archive)
+                if is_symlink:
+                    skipped_symlinks += 1
+                    continue
                 if item.is_dir():
                     continue
+                if strip_prefix is not None and relative.parts[0] == strip_prefix:
+                    stripped = relative.parts[1:]
+                    if not stripped:
+                        continue
+                    relative = PurePosixPath(*stripped)
                 target = (root_resolved.joinpath(*relative.parts)).resolve()
                 if not target.is_relative_to(root_resolved):
                     raise ArchiveValidationError("ZIP contains an unsafe file path or link.")
@@ -86,13 +119,18 @@ def extract_zip_safely(zip_path: Path, destination_root: Path) -> None:
         if exc.errno == errno.ENOSPC:
             raise ArchiveValidationError("Expanded ZIP exceeds the sandbox temporary disk limit.") from exc
         raise
+    return skipped_symlinks
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = argv if argv is not None else sys.argv[1:]
-    if len(args) != 1:
+    raw_args = list(argv if argv is not None else sys.argv[1:])
+    github_archive = False
+    if "--github-archive" in raw_args:
+        raw_args.remove("--github-archive")
+        github_archive = True
+    if len(raw_args) != 1:
         return _emit_error("Expected a single ZIP archive path.", EXIT_INTERNAL_ERROR)
-    zip_path = Path(args[0])
+    zip_path = Path(raw_args[0])
     if not zip_path.is_file():
         return _emit_error("The scan upload is missing.", EXIT_PERMANENT_ERROR)
 
@@ -100,8 +138,21 @@ def main(argv: list[str] | None = None) -> int:
         with tempfile.TemporaryDirectory(prefix="dpdp-scan-") as temp_dir:
             source_root = Path(temp_dir) / "source"
             source_root.mkdir()
-            extract_zip_safely(zip_path, source_root)
+            skipped_symlinks = extract_zip_safely(zip_path, source_root, github_archive=github_archive)
             findings = scan_directory(source_root)
+            if skipped_symlinks > 0:
+                findings.append({
+                    "id": "scanner_skipped_symlinks:summary:1",
+                    "rule": "scanner_skipped_symlinks",
+                    "title": f"{skipped_symlinks} symbolic link(s) skipped",
+                    "severity": "low",
+                    "file": "(scan-summary)",
+                    "line": 1,
+                    "explanation": (
+                        f"Skipped {skipped_symlinks} symbolic link(s) in the GitHub repository archive."
+                    ),
+                    "status": "needs_review",
+                })
     except ArchiveValidationError as exc:
         return _emit_error(str(exc), EXIT_PERMANENT_ERROR)
     except MemoryError:

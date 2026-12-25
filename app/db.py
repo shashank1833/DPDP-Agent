@@ -99,6 +99,8 @@ class Scan(Base):
     status: Mapped[str] = mapped_column(String(32), default="queued", index=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     findings: Mapped[list[dict]] = mapped_column(JSON, default=list)
+    repository_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    commit_sha: Mapped[str | None] = mapped_column(String(40), nullable=True)
 
 
 class Outbox(Base):
@@ -147,6 +149,56 @@ from sqlalchemy import event as _sa_event
 
 _sa_event.listen(AuditLog, "before_update", _block_audit_log_mutation)
 _sa_event.listen(AuditLog, "before_delete", _block_audit_log_mutation)
+
+
+class GitHubOAuthState(Base):
+    """Single-use, expiring OAuth state bound to session and organisation."""
+    __tablename__ = "github_oauth_states"
+
+    state_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("organisations.id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    session_token_hash: Mapped[str] = mapped_column(String(64), index=True)
+    expires_at: Mapped[datetime] = mapped_column(utc_datetime_type(), index=True)
+    used_at: Mapped[datetime | None] = mapped_column(utc_datetime_type(), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(utc_datetime_type(), default=lambda: datetime.now(timezone.utc))
+
+
+class GitHubInstallation(Base):
+    """Read-only GitHub App installation bound to one organisation."""
+    __tablename__ = "github_installations"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("organisations.id", ondelete="CASCADE"), index=True)
+    installation_id: Mapped[int] = mapped_column(Integer, unique=True, index=True)
+    account_login: Mapped[str] = mapped_column(String(200))
+    status: Mapped[str] = mapped_column(String(32), default="active", index=True)
+    created_by_user_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(utc_datetime_type(), default=lambda: datetime.now(timezone.utc))
+
+
+class Repository(Base):
+    __tablename__ = "repositories"
+    __table_args__ = (UniqueConstraint("org_id", "github_repo_id", name="uq_repositories_org_gh_id"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("organisations.id", ondelete="CASCADE"), index=True)
+    installation_row_id: Mapped[int] = mapped_column(
+        ForeignKey("github_installations.id", ondelete="CASCADE"), index=True
+    )
+    github_repo_id: Mapped[int] = mapped_column(Integer, index=True)
+    full_name: Mapped[str] = mapped_column(String(300))
+    default_branch: Mapped[str] = mapped_column(String(200), default="main")
+    created_at: Mapped[datetime] = mapped_column(utc_datetime_type(), default=lambda: datetime.now(timezone.utc))
+
+
+class WebhookDelivery(Base):
+    """Deduplication log for GitHub webhook deliveries."""
+    __tablename__ = "webhook_deliveries"
+
+    delivery_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    event_type: Mapped[str] = mapped_column(String(64), index=True)
+    received_at: Mapped[datetime] = mapped_column(utc_datetime_type(), default=lambda: datetime.now(timezone.utc))
 
 
 def make_engine(database_url: str):

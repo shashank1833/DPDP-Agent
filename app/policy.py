@@ -18,12 +18,15 @@ ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
         "member:read",
         "member:manage",
         "audit:read",
+        "repo:read",
+        "repo:manage",
     }),
     "reviewer": frozenset({
         "scan:list",
         "scan:read",
         "scan:review",
         "member:read",
+        "repo:read",
     }),
 }
 

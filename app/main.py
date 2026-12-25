@@ -9,17 +9,19 @@ import ipaddress
 import asyncio
 import os
 import stat
+import json
 import uuid
 import zipfile
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Literal
+from urllib.parse import urlencode
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, Response, UploadFile
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import case, delete, func, select, update
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -29,15 +31,31 @@ from sqlalchemy.orm import Session as DbSession
 from .db import (
     AuditLog,
     AuthThrottle,
+    GitHubInstallation,
+    GitHubOAuthState,
     Membership,
     Organisation,
     Outbox,
+    Repository,
     Scan,
     Session,
     User,
+    WebhookDelivery,
     make_engine,
     make_session_factory,
     verify_schema_at_head,
+)
+from .github_client import (
+    GitHubAccessError,
+    GitHubConfigError,
+    GitHubUnavailableError,
+    create_installation_token,
+    exchange_oauth_code,
+    list_user_installation_repositories,
+    list_user_installations,
+    load_github_config,
+    resolve_branch_commit_sha,
+    verify_webhook_signature,
 )
 from .policy import (
     get_authorized_scan,
@@ -57,7 +75,10 @@ SESSION_COOKIE_NAME = "dpdp_session"
 CSRF_COOKIE_NAME = "dpdp_csrf"
 CSRF_HEADER_NAME = "X-CSRF-Token"
 SKIPPED_FINDINGS_RULE = "scanner_skipped_findings"
+NOTICE_RULES = frozenset({"scanner_skipped_findings", "scanner_skipped_symlinks"})
 AUTH_AUDIT_ACTIONS = ("auth.login.succeeded", "auth.login.failed", "auth.logout")
+MAX_WEBHOOK_BYTES = 1 * 1024 * 1024
+OAUTH_STATE_TTL = timedelta(minutes=10)
 DUMMY_PASSWORD_HASH = hash_password("constant-time-login-check-placeholder")
 AUTH_WINDOW = timedelta(minutes=15)
 AUTH_ATTEMPT_LIMIT = 5
@@ -82,6 +103,25 @@ class OrganisationCreate(BaseModel):
 class MemberAdd(BaseModel):
     email: str = Field(min_length=3, max_length=320)
     role: Literal["owner", "reviewer"]
+
+
+class GitHubInstallationConnect(BaseModel):
+    installation_id: int = Field(gt=0)
+    code: str = Field(min_length=1, max_length=500)
+    state: str = Field(min_length=16, max_length=256)
+
+
+class GitHubRepoConnect(BaseModel):
+    installation_id: int = Field(gt=0)
+    github_repo_id: int = Field(gt=0)
+    code: str = Field(min_length=1, max_length=500)
+    state: str = Field(min_length=16, max_length=256)
+
+
+class RepoScanCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    branch: str | None = Field(default=None, min_length=1, max_length=200)
 
 
 def get_db() -> DbSession:
@@ -358,7 +398,7 @@ def _split_findings_and_notices(raw_findings: list[dict]) -> tuple[list[dict], l
     findings: list[dict] = []
     notices: list[dict] = []
     for item in raw_findings:
-        if isinstance(item, dict) and item.get("rule") == SKIPPED_FINDINGS_RULE:
+        if isinstance(item, dict) and item.get("rule") in NOTICE_RULES:
             notices.append(item)
         else:
             findings.append(item)
@@ -371,6 +411,8 @@ def _scan_data(scan: Scan) -> dict[str, object]:
     return {
         "id": scan.id,
         "org_id": scan.org_id,
+        "repository_id": scan.repository_id,
+        "commit_sha": scan.commit_sha,
         "filename": scan.filename,
         "created_at": scan.created_at,
         "status": scan.status,
@@ -468,6 +510,14 @@ def create_app(database_url: str | None = None, scan_spool_dir: str | Path | Non
             db.add(personal_org)
             db.flush()
             db.add(Membership(org_id=personal_org.id, user_id=user.id, role="owner"))
+            _record_audit(
+                db,
+                action="org.created",
+                org_id=personal_org.id,
+                actor_user_id=user.id,
+                target_type="organisation",
+                target_id=personal_org.id,
+            )
             token = new_session_token()
             csrf_token = new_session_token()
             db.add(Session(
@@ -958,7 +1008,7 @@ def create_app(database_url: str | None = None, scan_spool_dir: str | Path | Non
         findings = [dict(finding) for finding in record.findings]
         finding = next(
             (item for item in findings
-             if item["id"] == update.finding_id and item.get("rule") != SKIPPED_FINDINGS_RULE),
+             if item["id"] == update.finding_id and item.get("rule") not in NOTICE_RULES),
             None,
         )
         if finding is None:
@@ -1017,6 +1067,391 @@ def create_app(database_url: str | None = None, scan_spool_dir: str | Path | Non
             content=jsonable_encoder(report),
             headers={"Content-Disposition": f'attachment; filename="dpdp-scan-{record.id}-report.json"'},
         )
+
+    def _consume_oauth_state(
+        db: DbSession,
+        *,
+        raw_state: str,
+        org_id: int,
+        user_id: int,
+        session_token_hash: str,
+    ) -> None:
+        now = datetime.now(timezone.utc)
+        state_hash = token_digest(raw_state)
+        result = db.execute(
+            update(GitHubOAuthState)
+            .where(
+                GitHubOAuthState.state_hash == state_hash,
+                GitHubOAuthState.org_id == org_id,
+                GitHubOAuthState.user_id == user_id,
+                GitHubOAuthState.session_token_hash == session_token_hash,
+                GitHubOAuthState.used_at.is_(None),
+                GitHubOAuthState.expires_at > now,
+            )
+            .values(used_at=now)
+        )
+        if result.rowcount != 1:
+            db.rollback()
+            raise HTTPException(400, "Invalid, expired, or already-used OAuth state.")
+        db.commit()
+
+    def _cancel_repo_scans(db: DbSession, repo_ids: list[int], reason: str) -> None:
+        if not repo_ids:
+            return
+        now = datetime.now(timezone.utc)
+        scan_ids = list(
+            db.scalars(
+                select(Scan.id).where(
+                    Scan.repository_id.in_(repo_ids),
+                    Scan.status.in_(("queued", "fetching", "scanning")),
+                )
+            ).all()
+        )
+        if not scan_ids:
+            return
+        db.execute(
+            update(Scan)
+            .where(Scan.id.in_(scan_ids))
+            .values(status="failed", error=reason)
+        )
+        db.execute(
+            update(Outbox)
+            .where(Outbox.scan_id.in_(scan_ids), Outbox.status.in_(("pending", "processing")))
+            .values(status="cancelled", processed_at=now, finished_at=now, claim_token=None, lease_expires_at=None)
+        )
+
+    @application.post("/api/organisations/{org_id}/github/oauth/start")
+    def start_github_oauth(
+        org_id: int,
+        user: User = Depends(current_user),
+        session: Session = Depends(require_csrf),
+        db: DbSession = Depends(get_db),
+    ) -> dict[str, str]:
+        require_org_permission(db, user, org_id, "repo:manage")
+        cfg = load_github_config()
+        raw_state = new_session_token()
+        db.add(
+            GitHubOAuthState(
+                state_hash=token_digest(raw_state),
+                org_id=org_id,
+                user_id=user.id,
+                session_token_hash=session.token_hash,
+                expires_at=datetime.now(timezone.utc) + OAUTH_STATE_TTL,
+            )
+        )
+        db.commit()
+        params = urlencode({
+            "client_id": cfg.client_id,
+            "redirect_uri": cfg.oauth_redirect_uri,
+            "state": raw_state,
+        })
+        return {"state": raw_state, "authorize_url": f"{cfg.oauth_authorize_url}?{params}"}
+
+    @application.post("/api/organisations/{org_id}/github/installations", status_code=201)
+    def connect_github_installation(
+        org_id: int,
+        payload: GitHubInstallationConnect,
+        user: User = Depends(current_user),
+        session: Session = Depends(require_csrf),
+        db: DbSession = Depends(get_db),
+    ) -> dict[str, object]:
+        org, _ = require_org_permission(db, user, org_id, "repo:manage")
+        _consume_oauth_state(
+            db,
+            raw_state=payload.state,
+            org_id=org.id,
+            user_id=user.id,
+            session_token_hash=session.token_hash,
+        )
+        cfg = load_github_config()
+        try:
+            user_token = exchange_oauth_code(payload.code, cfg)
+            installations = list_user_installations(user_token, cfg)
+        except GitHubConfigError as exc:
+            raise HTTPException(503, str(exc))
+        except GitHubUnavailableError as exc:
+            raise HTTPException(503, str(exc))
+        except GitHubAccessError as exc:
+            raise HTTPException(403, str(exc))
+
+        matched = next((item for item in installations if item.get("id") == payload.installation_id), None)
+        if matched is None:
+            raise HTTPException(403, "You do not have access to that GitHub App installation.")
+
+        existing = db.scalar(
+            select(GitHubInstallation).where(GitHubInstallation.installation_id == payload.installation_id)
+        )
+        if existing is not None:
+            raise HTTPException(409, "That GitHub App installation is already connected.")
+
+        account_login = str((matched.get("account") or {}).get("login") or "unknown")[:200]
+        record = GitHubInstallation(
+            org_id=org.id,
+            installation_id=payload.installation_id,
+            account_login=account_login,
+            status="active",
+            created_by_user_id=user.id,
+        )
+        db.add(record)
+        db.flush()
+        _record_audit(
+            db,
+            action="github.installation.connected",
+            org_id=org.id,
+            actor_user_id=user.id,
+            target_type="github_installation",
+            target_id=record.id,
+        )
+        db.commit()
+        db.refresh(record)
+        return {
+            "id": record.id,
+            "org_id": record.org_id,
+            "installation_id": record.installation_id,
+            "account_login": record.account_login,
+            "status": record.status,
+        }
+
+    @application.get("/api/organisations/{org_id}/repositories")
+    def list_repositories(
+        org_id: int,
+        user: User = Depends(current_user),
+        db: DbSession = Depends(get_db),
+    ) -> list[dict[str, object]]:
+        require_org_permission(db, user, org_id, "repo:read")
+        repos = db.scalars(
+            select(Repository).where(Repository.org_id == org_id).order_by(Repository.id)
+        ).all()
+        return [
+            {
+                "id": repo.id,
+                "org_id": repo.org_id,
+                "github_repo_id": repo.github_repo_id,
+                "full_name": repo.full_name,
+                "default_branch": repo.default_branch,
+                "created_at": repo.created_at,
+            }
+            for repo in repos
+        ]
+
+    @application.post("/api/organisations/{org_id}/repositories", status_code=201)
+    def connect_repository(
+        org_id: int,
+        payload: GitHubRepoConnect,
+        user: User = Depends(current_user),
+        session: Session = Depends(require_csrf),
+        db: DbSession = Depends(get_db),
+    ) -> dict[str, object]:
+        org, _ = require_org_permission(db, user, org_id, "repo:manage")
+        installation = db.scalar(
+            select(GitHubInstallation).where(
+                GitHubInstallation.org_id == org.id,
+                GitHubInstallation.installation_id == payload.installation_id,
+                GitHubInstallation.status == "active",
+            )
+        )
+        if installation is None:
+            raise HTTPException(404, "GitHub installation not found for this organisation.")
+
+        _consume_oauth_state(
+            db,
+            raw_state=payload.state,
+            org_id=org.id,
+            user_id=user.id,
+            session_token_hash=session.token_hash,
+        )
+        cfg = load_github_config()
+        try:
+            user_token = exchange_oauth_code(payload.code, cfg)
+            accessible = list_user_installation_repositories(user_token, payload.installation_id, cfg)
+        except (GitHubConfigError, GitHubUnavailableError) as exc:
+            raise HTTPException(503, str(exc))
+        except GitHubAccessError as exc:
+            raise HTTPException(403, str(exc))
+
+        matched = next((repo for repo in accessible if repo.get("id") == payload.github_repo_id), None)
+        if matched is None:
+            raise HTTPException(403, "You do not have access to that repository in this installation.")
+
+        existing = db.scalar(
+            select(Repository).where(
+                Repository.org_id == org.id,
+                Repository.github_repo_id == payload.github_repo_id,
+            )
+        )
+        if existing is not None:
+            raise HTTPException(409, "Repository is already connected to this organisation.")
+
+        repo = Repository(
+            org_id=org.id,
+            installation_row_id=installation.id,
+            github_repo_id=payload.github_repo_id,
+            full_name=str(matched.get("full_name") or "")[:300],
+            default_branch=str(matched.get("default_branch") or "main")[:200],
+        )
+        db.add(repo)
+        db.flush()
+        _record_audit(
+            db,
+            action="github.repository.connected",
+            org_id=org.id,
+            actor_user_id=user.id,
+            target_type="repository",
+            target_id=repo.id,
+        )
+        db.commit()
+        db.refresh(repo)
+        return {
+            "id": repo.id,
+            "org_id": repo.org_id,
+            "github_repo_id": repo.github_repo_id,
+            "full_name": repo.full_name,
+            "default_branch": repo.default_branch,
+            "created_at": repo.created_at,
+        }
+
+    @application.post("/api/repositories/{repo_id}/scans", status_code=202)
+    def create_repository_scan(
+        repo_id: int,
+        payload: RepoScanCreate | None = None,
+        user: User = Depends(current_user),
+        _csrf: Session = Depends(require_csrf),
+        db: DbSession = Depends(get_db),
+    ) -> Response:
+        repo = db.get(Repository, repo_id)
+        if repo is None:
+            raise HTTPException(404, "Repository not found.")
+        require_org_permission(db, user, repo.org_id, "scan:create")
+        installation = db.get(GitHubInstallation, repo.installation_row_id)
+        if installation is None or installation.status != "active":
+            raise HTTPException(409, "GitHub installation is inactive or removed.")
+
+        branch = (payload.branch.strip() if payload and payload.branch else repo.default_branch)
+        cfg = load_github_config()
+        try:
+            installation_token = create_installation_token(installation.installation_id, cfg)
+            commit_sha = resolve_branch_commit_sha(installation_token, repo.full_name, branch, cfg)
+        except (GitHubConfigError, GitHubUnavailableError) as exc:
+            raise HTTPException(503, str(exc))
+        except GitHubAccessError as exc:
+            raise HTTPException(403, str(exc))
+
+        upload_id = uuid.uuid4().hex
+        record = Scan(
+            user_id=user.id,
+            org_id=repo.org_id,
+            repository_id=repo.id,
+            commit_sha=commit_sha,
+            filename=f"{repo.full_name}@{commit_sha[:7]}.zip"[:255],
+            status="queued",
+            findings=[],
+        )
+        db.add(record)
+        db.flush()
+        db.add(
+            Outbox(
+                event_type="repo_scan.requested",
+                scan_id=record.id,
+                user_id=user.id,
+                org_id=repo.org_id,
+                upload_id=upload_id,
+                payload={
+                    "scan_id": record.id,
+                    "user_id": user.id,
+                    "org_id": repo.org_id,
+                    "upload_id": upload_id,
+                    "source_type": "github",
+                    "installation_id": installation.installation_id,
+                    "full_name": repo.full_name,
+                    "commit_sha": commit_sha,
+                },
+            )
+        )
+        _record_audit(
+            db,
+            action="scan.uploaded",
+            org_id=repo.org_id,
+            actor_user_id=user.id,
+            target_type="scan",
+            target_id=record.id,
+            details={"source_type": "github"},
+        )
+        db.commit()
+        db.refresh(record)
+        return JSONResponse(jsonable_encoder(_scan_data(record)), status_code=202)
+
+    @application.post("/api/webhooks/github")
+    async def github_webhook(
+        request: Request,
+        x_github_event: Annotated[str | None, Header(alias="X-GitHub-Event")] = None,
+        x_github_delivery: Annotated[str | None, Header(alias="X-GitHub-Delivery")] = None,
+        x_hub_signature_256: Annotated[str | None, Header(alias="X-Hub-Signature-256")] = None,
+        db: DbSession = Depends(get_db),
+    ) -> dict[str, str]:
+        raw_body = bytearray()
+        async for chunk in request.stream():
+            raw_body.extend(chunk)
+            if len(raw_body) > MAX_WEBHOOK_BYTES:
+                raise HTTPException(413, "Webhook payload exceeds the 1 MB limit.")
+        raw_bytes = bytes(raw_body)
+
+        cfg = load_github_config()
+        if not verify_webhook_signature(raw_bytes, x_hub_signature_256, cfg.webhook_secret):
+            raise HTTPException(401, "Invalid webhook signature.")
+        if not x_github_delivery or not x_github_event:
+            raise HTTPException(400, "Missing GitHub webhook headers.")
+
+        try:
+            body = json.loads(raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise HTTPException(400, "Invalid JSON webhook payload.")
+
+        # Record delivery ID in the same transaction as the webhook side effects.
+        db.add(WebhookDelivery(delivery_id=x_github_delivery[:128], event_type=x_github_event[:64]))
+        try:
+            action = body.get("action")
+            inst_id = (body.get("installation") or {}).get("id")
+            if x_github_event == "installation" and isinstance(inst_id, int):
+                inst = db.scalar(
+                    select(GitHubInstallation).where(GitHubInstallation.installation_id == inst_id)
+                )
+                if inst is not None and action in ("deleted", "suspend"):
+                    inst.status = "deleted" if action == "deleted" else "suspended"
+                    repo_ids = list(
+                        db.scalars(
+                            select(Repository.id).where(Repository.installation_row_id == inst.id)
+                        ).all()
+                    )
+                    reason = (
+                        "GitHub App installation was removed."
+                        if action == "deleted"
+                        else "GitHub App installation was suspended."
+                    )
+                    _cancel_repo_scans(db, repo_ids, reason)
+            elif x_github_event == "installation_repositories" and action == "removed" and isinstance(inst_id, int):
+                inst = db.scalar(
+                    select(GitHubInstallation).where(GitHubInstallation.installation_id == inst_id)
+                )
+                removed_gh_ids = [
+                    item.get("id") for item in (body.get("repositories_removed") or []) if isinstance(item.get("id"), int)
+                ]
+                if inst is not None and removed_gh_ids:
+                    repo_ids = list(
+                        db.scalars(
+                            select(Repository.id).where(
+                                Repository.installation_row_id == inst.id,
+                                Repository.github_repo_id.in_(removed_gh_ids),
+                            )
+                        ).all()
+                    )
+                    _cancel_repo_scans(db, repo_ids, "Repository access was removed from the GitHub App installation.")
+                    if repo_ids:
+                        db.execute(delete(Repository).where(Repository.id.in_(repo_ids)))
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            return {"status": "duplicate"}
+        return {"status": "accepted"}
 
     return application
 

@@ -121,6 +121,8 @@ def _build_docker_run_command(
     container_name: str,
     resolved_zip: Path,
     entrypoint_override: list[str] | None = None,
+    *,
+    github_archive: bool = False,
 ) -> list[str]:
     command = [
         config.docker_bin,
@@ -151,6 +153,8 @@ def _build_docker_run_command(
         command.extend(["--entrypoint", entrypoint_override[0], config.image, *entrypoint_override[1:]])
     else:
         command.append(config.image)
+        if github_archive:
+            command.append("--github-archive")
     return command
 
 
@@ -328,13 +332,16 @@ def run_sandbox_scan(
     *,
     abort: threading.Event | None = None,
     config: SandboxConfig | None = None,
+    github_archive: bool = False,
 ) -> list[dict[str, object]]:
     """Run one ZIP scan inside a fresh locked-down Docker container. Never falls back to host."""
     cfg = config or load_sandbox_config()
     resolved_zip = _validate_upload_path(spool_dir, upload_id)
     _ensure_sandbox_available(cfg)
     container_name = f"dpdp-scan-{uuid.uuid4().hex}"
-    command = _build_docker_run_command(cfg, container_name, resolved_zip)
+    command = _build_docker_run_command(
+        cfg, container_name, resolved_zip, github_archive=github_archive
+    )
 
     returncode, raw_stdout, raw_stderr = _run_container_raw(cfg, command, container_name, abort=abort)
     if returncode == 0:
