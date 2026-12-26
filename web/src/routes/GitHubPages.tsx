@@ -2,32 +2,38 @@ import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, Navigate, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { AppShell } from "../components/AppShell";
+import { ConfirmDisconnectDialog } from "../components/ConfirmDisconnectDialog";
 import {
   connectGitHubInstallation,
   connectRepository,
   disconnectGitHubInstallation,
   formatApiError,
+  getGitHubConfig,
   getMe,
+  listAvailableInstallations,
   listAvailableRepositories,
   listGitHubInstallations,
   listOrganisations,
   listRepositories,
   startGitHubOAuth,
   startRepositoryScan,
+  type AvailableInstallation,
   type AvailableRepository,
+  type GitHubInstallation,
 } from "../lib/api";
 
 const OAUTH_CONTEXT_KEY = "dpdp_github_oauth";
 
 interface PendingOAuthContext {
   orgId: number;
-  action: "connect_installation" | "list_repos" | "connect_repo";
+  action: "list_installations" | "connect_installation" | "list_repos" | "connect_repo";
   installationId?: number;
   githubRepoId?: number;
 }
 
 interface GitHubLocationState {
   message?: string;
+  availableInstallations?: AvailableInstallation[];
   availableRepos?: AvailableRepository[];
   installationId?: number;
 }
@@ -43,7 +49,9 @@ function readAndClearOAuthContext(): PendingOAuthContext | null {
   try {
     const parsed = JSON.parse(raw) as Partial<PendingOAuthContext>;
     if (typeof parsed.orgId !== "number" || !parsed.action) return null;
-    if (!["connect_installation", "list_repos", "connect_repo"].includes(parsed.action)) return null;
+    if (!["list_installations", "connect_installation", "list_repos", "connect_repo"].includes(parsed.action)) {
+      return null;
+    }
     return parsed as PendingOAuthContext;
   } catch {
     return null;
@@ -56,19 +64,31 @@ export function GitHubPage() {
   const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
   const routeState = (location.state as GitHubLocationState | null) || null;
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  const focusHeadingAfterDisconnect = useRef(false);
 
   const [error, setError] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(routeState?.message ?? null);
+  const [availableInstallations, setAvailableInstallations] = useState<AvailableInstallation[]>(
+    routeState?.availableInstallations ?? [],
+  );
   const [availableRepos, setAvailableRepos] = useState<AvailableRepository[]>(routeState?.availableRepos ?? []);
   const [availableInstallationId, setAvailableInstallationId] = useState<number | null>(
     routeState?.installationId ?? null,
   );
   const [branchByRepo, setBranchByRepo] = useState<Record<number, string>>({});
+  const [pendingDisconnect, setPendingDisconnect] = useState<GitHubInstallation | null>(null);
+  const [disconnectError, setDisconnectError] = useState<string | null>(null);
 
   const meQuery = useQuery({ queryKey: ["me"], queryFn: getMe, retry: false });
   const orgsQuery = useQuery({
     queryKey: ["organisations"],
     queryFn: listOrganisations,
+    enabled: Boolean(meQuery.data),
+  });
+  const configQuery = useQuery({
+    queryKey: ["github-config"],
+    queryFn: getGitHubConfig,
     enabled: Boolean(meQuery.data),
   });
 
@@ -81,6 +101,15 @@ export function GitHubPage() {
     null;
   const activeOrg = orgs.find((org) => org.id === activeOrgId) || null;
   const isOwner = activeOrg?.role === "owner";
+
+  useEffect(() => {
+    if (!pendingDisconnect && focusHeadingAfterDisconnect.current) {
+      focusHeadingAfterDisconnect.current = false;
+      const timer = window.setTimeout(() => headingRef.current?.focus(), 0);
+      return () => window.clearTimeout(timer);
+    }
+    return undefined;
+  }, [pendingDisconnect]);
 
   const installationsQuery = useQuery({
     queryKey: ["github-installations", activeOrgId],
@@ -110,6 +139,9 @@ export function GitHubPage() {
   const disconnectMutation = useMutation({
     mutationFn: (installationRowId: number) => disconnectGitHubInstallation(activeOrgId!, installationRowId),
     onSuccess: () => {
+      focusHeadingAfterDisconnect.current = true;
+      setPendingDisconnect(null);
+      setDisconnectError(null);
       setError(null);
       setStatusMessage("GitHub installation disconnected and queued scans cancelled.");
       setAvailableRepos([]);
@@ -118,7 +150,7 @@ export function GitHubPage() {
       queryClient.invalidateQueries({ queryKey: ["repositories", activeOrgId] });
       queryClient.invalidateQueries({ queryKey: ["scans", activeOrgId] });
     },
-    onError: (err) => setError(formatApiError(err, "Could not disconnect installation.")),
+    onError: (err) => setDisconnectError(formatApiError(err, "Could not disconnect installation.")),
   });
 
   const scanMutation = useMutation({
@@ -148,6 +180,7 @@ export function GitHubPage() {
 
   const installations = installationsQuery.data || [];
   const repositories = reposQuery.data || [];
+  const installUrl = configQuery.data?.install_url || null;
 
   return (
     <AppShell user={meQuery.data}>
@@ -155,9 +188,11 @@ export function GitHubPage() {
         <section className="rounded-xl border border-border bg-surface p-5">
           <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
             <div>
-              <h1 className="font-serif text-3xl font-semibold">GitHub integration</h1>
+              <h1 ref={headingRef} tabIndex={-1} className="focus-ring font-serif text-3xl font-semibold">
+                GitHub integration
+              </h1>
               <p className="mt-2 max-w-reading text-sm text-muted">
-                Connect a read-only GitHub App installation (admins only), choose repositories, and start a scan.
+                Install the read-only GitHub App on an account you administer, connect it here, choose repositories, and start a scan.
               </p>
             </div>
             {orgs.length > 0 ? (
@@ -174,6 +209,7 @@ export function GitHubPage() {
                     setSearchParams(nextId === meQuery.data.personal_org_id ? {} : { org: String(nextId) });
                     setError(null);
                     setStatusMessage(null);
+                    setAvailableInstallations([]);
                     setAvailableRepos([]);
                     setAvailableInstallationId(null);
                   }}
@@ -201,12 +237,22 @@ export function GitHubPage() {
           ) : null}
 
           {isOwner && activeOrgId !== null ? (
-            <div className="mt-4">
+            <div className="mt-4 flex flex-wrap gap-3">
+              {installUrl ? (
+                <a
+                  href={installUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="button button-secondary"
+                >
+                  Install GitHub App
+                </a>
+              ) : null}
               <button
                 type="button"
                 className="button button-primary"
                 disabled={startOAuthMutation.isPending}
-                onClick={() => startOAuthMutation.mutate({ orgId: activeOrgId, action: "connect_installation" })}
+                onClick={() => startOAuthMutation.mutate({ orgId: activeOrgId, action: "list_installations" })}
               >
                 {startOAuthMutation.isPending ? "Redirecting to GitHub…" : "Connect GitHub"}
               </button>
@@ -217,6 +263,49 @@ export function GitHubPage() {
             </p>
           ) : null}
         </section>
+
+        {availableInstallations.length > 0 && isOwner && activeOrgId !== null ? (
+          <section aria-labelledby="available-installations-heading" className="rounded-xl border border-border bg-surface p-5">
+            <h2 id="available-installations-heading" className="font-serif text-xl font-semibold">
+              Choose a GitHub installation
+            </h2>
+            <p className="mt-1 text-sm text-muted">
+              Only installations you administer are shown. Because each authorization code is single-use, selecting Connect will ask GitHub to confirm access and re-verify admin status.
+            </p>
+            <div className="mt-3 grid gap-2">
+              {availableInstallations.map((inst) => (
+                <div
+                  key={inst.id}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border p-3 text-sm"
+                >
+                  <div className="min-w-0 flex-1">
+                    <span className="font-medium">{inst.account_login}</span>
+                    <span className="ml-2 text-xs text-muted">{inst.account_type}</span>
+                    <span className="ml-2 text-xs text-muted">ID {inst.id}</span>
+                  </div>
+                  {inst.already_connected ? (
+                    <span className="status-badge status-success">connected</span>
+                  ) : (
+                    <button
+                      type="button"
+                      className="button button-primary min-h-[34px] px-3 py-1 text-xs"
+                      disabled={startOAuthMutation.isPending}
+                      onClick={() =>
+                        startOAuthMutation.mutate({
+                          orgId: activeOrgId,
+                          action: "connect_installation",
+                          installationId: inst.id,
+                        })
+                      }
+                    >
+                      Connect
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          </section>
+        ) : null}
 
         <section aria-labelledby="installations-heading" className="rounded-xl border border-border bg-surface p-5">
           <h2 id="installations-heading" className="font-serif text-xl font-semibold">
@@ -261,8 +350,10 @@ export function GitHubPage() {
                       <button
                         type="button"
                         className="button button-ghost min-h-[34px] px-3 py-1 text-xs text-danger"
-                        disabled={disconnectMutation.isPending}
-                        onClick={() => disconnectMutation.mutate(inst.id)}
+                        onClick={() => {
+                          setDisconnectError(null);
+                          setPendingDisconnect(inst);
+                        }}
                       >
                         Disconnect
                       </button>
@@ -280,7 +371,7 @@ export function GitHubPage() {
               Choose a repository
             </h2>
             <p className="mt-1 text-sm text-muted">
-              Select a repository from installation {availableInstallationId} to connect.
+              Select a repository from installation {availableInstallationId} to connect. GitHub will ask to confirm access once more to verify repository access with a fresh single-use code.
             </p>
             <div className="mt-3 grid gap-2">
               {availableRepos.map((repo) => (
@@ -371,6 +462,22 @@ export function GitHubPage() {
           )}
         </section>
       </div>
+
+      <ConfirmDisconnectDialog
+        open={Boolean(pendingDisconnect)}
+        accountLogin={pendingDisconnect?.account_login || ""}
+        isDisconnecting={disconnectMutation.isPending}
+        error={disconnectError}
+        onCancel={() => {
+          setPendingDisconnect(null);
+          setDisconnectError(null);
+        }}
+        onConfirm={() => {
+          if (pendingDisconnect) {
+            disconnectMutation.mutate(pendingDisconnect.id);
+          }
+        }}
+      />
     </AppShell>
   );
 }
@@ -389,7 +496,6 @@ export function GitHubCallbackPage() {
     const params = new URLSearchParams(window.location.search);
     const code = params.get("code") || "";
     const state = params.get("state") || "";
-    const installationIdRaw = params.get("installation_id") || "";
     // Remove OAuth parameters from the browser URL bar immediately.
     window.history.replaceState({}, "", "/github/callback");
 
@@ -403,14 +509,35 @@ export function GitHubCallbackPage() {
       return;
     }
 
-    const parsedInstId =
-      ctx.installationId ?? (/^\d+$/.test(installationIdRaw) ? Number(installationIdRaw) : null);
-    if (!parsedInstId || parsedInstId <= 0) {
-      setError("GitHub did not return a valid installation ID.");
+    const targetPath = `/github?org=${ctx.orgId}`;
+
+    if (ctx.action === "list_installations") {
+      listAvailableInstallations(ctx.orgId, code, state)
+        .then((installations) => {
+          if (installations.length === 0) {
+            navigate(targetPath, {
+              replace: true,
+              state: {
+                message:
+                  "No GitHub App installations found where you are an admin. Install the app first, then click Connect GitHub.",
+              },
+            });
+            return;
+          }
+          navigate(targetPath, {
+            replace: true,
+            state: { availableInstallations: installations },
+          });
+        })
+        .catch((err) => setError(formatApiError(err, "Could not load your GitHub installations.")));
       return;
     }
 
-    const targetPath = `/github?org=${ctx.orgId}`;
+    const parsedInstId = ctx.installationId ?? null;
+    if (!parsedInstId || parsedInstId <= 0) {
+      setError("Missing installation ID for this GitHub connection step. Start again from the GitHub page.");
+      return;
+    }
 
     if (ctx.action === "connect_installation") {
       connectGitHubInstallation(ctx.orgId, parsedInstId, code, state)

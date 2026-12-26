@@ -120,6 +120,11 @@ class GitHubRepoConnect(BaseModel):
     state: str = Field(min_length=16, max_length=256)
 
 
+class GitHubOAuthExchange(BaseModel):
+    code: str = Field(min_length=1, max_length=500)
+    state: str = Field(min_length=16, max_length=256)
+
+
 class GitHubAvailableReposRequest(BaseModel):
     installation_id: int = Field(gt=0)
     code: str = Field(min_length=1, max_length=500)
@@ -1128,6 +1133,48 @@ def create_app(database_url: str | None = None, scan_spool_dir: str | Path | Non
             .values(status="cancelled", processed_at=now, finished_at=now, claim_token=None, lease_expires_at=None)
         )
 
+    def _is_installation_admin(
+        user_token: str,
+        installation: dict,
+        cfg,
+        *,
+        gh_user: dict | None = None,
+        skip_org_errors: bool = False,
+    ) -> bool:
+        account = installation.get("account") or {}
+        account_type = account.get("type")
+        account_id = account.get("id")
+        account_login = str(account.get("login") or "")
+        if account_type == "User":
+            if gh_user is None:
+                gh_user = get_authenticated_user(user_token, cfg)
+            return isinstance(account_id, int) and gh_user.get("id") == account_id
+        if account_type == "Organization":
+            if not account_login:
+                return False
+            try:
+                membership = get_user_org_membership(user_token, account_login, cfg)
+            except GitHubAccessError:
+                if skip_org_errors:
+                    return False
+                raise
+            return membership.get("state") == "active" and membership.get("role") == "admin"
+        return False
+
+    @application.get("/api/github/config")
+    def get_github_app_config(
+        _user: User = Depends(current_user),
+    ) -> dict[str, object]:
+        cfg = load_github_config()
+        from urllib.parse import quote
+
+        install_url = f"https://github.com/apps/{quote(cfg.app_slug, safe='')}/installations/new" if cfg.app_slug else None
+        return {
+            "app_slug": cfg.app_slug or None,
+            "install_url": install_url,
+            "configured": bool(cfg.client_id and cfg.app_slug),
+        }
+
     @application.post("/api/organisations/{org_id}/github/oauth/start")
     def start_github_oauth(
         org_id: int,
@@ -1154,6 +1201,61 @@ def create_app(database_url: str | None = None, scan_spool_dir: str | Path | Non
             "state": raw_state,
         })
         return {"state": raw_state, "authorize_url": f"{cfg.oauth_authorize_url}?{params}"}
+
+    @application.post("/api/organisations/{org_id}/github/available-installations")
+    def list_available_installations(
+        org_id: int,
+        payload: GitHubOAuthExchange,
+        user: User = Depends(current_user),
+        session: Session = Depends(require_csrf),
+        db: DbSession = Depends(get_db),
+    ) -> list[dict[str, object]]:
+        org, _ = require_org_permission(db, user, org_id, "repo:manage")
+        _consume_oauth_state(
+            db,
+            raw_state=payload.state,
+            org_id=org.id,
+            user_id=user.id,
+            session_token_hash=session.token_hash,
+        )
+        cfg = load_github_config()
+        try:
+            user_token = exchange_oauth_code(payload.code, cfg)
+            installations = list_user_installations(user_token, cfg)
+            gh_user = get_authenticated_user(user_token, cfg)
+        except (GitHubConfigError, GitHubUnavailableError) as exc:
+            raise HTTPException(503, str(exc))
+        except GitHubAccessError as exc:
+            raise HTTPException(403, str(exc))
+
+        connected_ids = set(
+            db.scalars(select(GitHubInstallation.installation_id)).all()
+        )
+        results: list[dict[str, object]] = []
+        for item in installations:
+            inst_id = item.get("id")
+            if not isinstance(inst_id, int):
+                continue
+            try:
+                is_admin = _is_installation_admin(
+                    user_token,
+                    item,
+                    cfg,
+                    gh_user=gh_user,
+                    skip_org_errors=True,
+                )
+            except (GitHubConfigError, GitHubUnavailableError) as exc:
+                raise HTTPException(503, str(exc))
+            if not is_admin:
+                continue
+            account = item.get("account") or {}
+            results.append({
+                "id": inst_id,
+                "account_login": str(account.get("login") or "unknown")[:200],
+                "account_type": str(account.get("type") or "unknown"),
+                "already_connected": inst_id in connected_ids,
+            })
+        return results
 
     @application.get("/api/organisations/{org_id}/github/installations")
     def list_github_installations(
@@ -1212,19 +1314,14 @@ def create_app(database_url: str | None = None, scan_spool_dir: str | Path | Non
 
         account = matched.get("account") or {}
         account_type = account.get("type")
-        account_id = account.get("id")
         account_login = str(account.get("login") or "unknown")[:200]
         try:
-            if account_type == "User":
-                gh_user = get_authenticated_user(user_token, cfg)
-                if not isinstance(account_id, int) or gh_user.get("id") != account_id:
-                    raise HTTPException(403, "Only the owner of this personal GitHub account may connect it.")
-            elif account_type == "Organization":
-                membership = get_user_org_membership(user_token, account_login, cfg)
-                if membership.get("state") != "active" or membership.get("role") != "admin":
-                    raise HTTPException(403, "Only an active GitHub organisation admin may connect this installation.")
-            else:
+            if account_type not in ("User", "Organization"):
                 raise HTTPException(403, "Unsupported GitHub account type for this installation.")
+            if not _is_installation_admin(user_token, matched, cfg):
+                if account_type == "User":
+                    raise HTTPException(403, "Only the owner of this personal GitHub account may connect it.")
+                raise HTTPException(403, "Only an active GitHub organisation admin may connect this installation.")
         except (GitHubConfigError, GitHubUnavailableError) as exc:
             raise HTTPException(503, str(exc))
         except GitHubAccessError as exc:

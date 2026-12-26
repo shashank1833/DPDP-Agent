@@ -121,14 +121,18 @@ uvicorn app.main:app --host 127.0.0.1 --port 8001 --no-proxy-headers
 python -m app.worker
 ```
 
-### GitHub App permissions
+### GitHub App setup checklist
 
-Configure the GitHub App as read-only with these permissions:
+Configure the GitHub App as read-only before connecting repositories:
 
-- **Repository permissions:** `Contents: read`, `Metadata: read` (no write permissions).
-- **Organisation permissions:** `Members: read` (required so the API can verify the connecting user is an active GitHub organisation `admin` via `GET /user/memberships/orgs/{org}`; read-only members are refused).
-- **Webhook events:** subscribe to `installation` (`created`, `deleted`, `suspend`, `unsuspend`) and `installation_repositories` (`removed`).
-- **User authorization callback URL:** `http://127.0.0.1:5173/github/callback` (set `GITHUB_OAUTH_REDIRECT_URI` to match).
+- [ ] **Callback URL:** `http://127.0.0.1:5173/github/callback` (must match `GITHUB_OAUTH_REDIRECT_URI`).
+- [ ] **Request user authorization (OAuth) during installation:** leave **OFF** (unchecked). Users install the app via the **Install GitHub App** link (`https://github.com/apps/{GITHUB_APP_SLUG}/installations/new`) and then click **Connect GitHub** so the app's single-use OAuth flow lists the installations they administer.
+- [ ] **Webhook URL:** `https://<your-public-host>/api/webhooks/github` (or tunnel URL for local testing).
+- [ ] **Webhook secret:** generate a strong random value and set `GITHUB_WEBHOOK_SECRET` to match.
+- [ ] **Repository permissions:** `Contents: read`, `Metadata: read` (no write permissions).
+- [ ] **Organisation permissions:** `Members: read` (required so the API can verify the connecting user is an active GitHub organisation `admin` via `GET /user/memberships/orgs/{org}`; read-only members are refused).
+- [ ] **Webhook events:** subscribe to `installation` (`created`, `deleted`, `suspend`, `unsuspend`) and `installation_repositories` (`removed`).
+- [ ] **Environment variables:** set `GITHUB_APP_ID`, `GITHUB_APP_SLUG`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, `GITHUB_WEBHOOK_SECRET`, and `GITHUB_OAUTH_REDIRECT_URI` (see [Environment variables](#environment-variables-env-is-not-auto-loaded) above).
 
 ### Client IP and reverse proxies
 

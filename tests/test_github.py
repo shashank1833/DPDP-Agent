@@ -769,3 +769,102 @@ def test_github_installation_and_repo_ids_use_biginteger(gh_env):
         assert insts[0]["installation_id"] == big_inst_id
         repos = c.get(f"/api/organisations/{u['personal_org_id']}/repositories").json()
         assert repos[0]["github_repo_id"] == big_repo_id
+
+
+def test_github_config_returns_install_url_from_slug(gh_env):
+    app, _ = gh_env
+    with TestClient(app, base_url="https://testserver") as c:
+        _register(c, "gh-cfg@example.test")
+        res = c.get("/api/github/config")
+        assert res.status_code == 200
+        body = res.json()
+        assert body["app_slug"] == "dpdp-fixer-test"
+        assert body["install_url"] == "https://github.com/apps/dpdp-fixer-test/installations/new"
+
+
+def test_available_installations_lists_only_admin_installations_and_rechecks_on_connect(gh_env, monkeypatch):
+    app, _ = gh_env
+    monkeypatch.setattr(main_module, "exchange_oauth_code", lambda code, cfg: "ghu_temp_user_tok")
+    monkeypatch.setattr(main_module, "get_authenticated_user", lambda token, cfg: {"id": 55, "login": "alice"})
+    monkeypatch.setattr(
+        main_module,
+        "list_user_installations",
+        lambda token, cfg: [
+            {"id": 2001, "account": {"id": 55, "login": "alice", "type": "User"}},
+            {"id": 2002, "account": {"id": 99, "login": "other-user", "type": "User"}},
+            {"id": 2003, "account": {"id": 300, "login": "admin-org", "type": "Organization"}},
+            {"id": 2004, "account": {"id": 400, "login": "readonly-org", "type": "Organization"}},
+        ],
+    )
+
+    def org_membership(token, org_login, cfg):
+        if org_login == "admin-org":
+            return {"role": "admin", "state": "active"}
+        return {"role": "member", "state": "active"}
+
+    monkeypatch.setattr(main_module, "get_user_org_membership", org_membership)
+
+    with TestClient(app, base_url="https://testserver") as owner_c, TestClient(
+        app, base_url="https://testserver"
+    ) as rev_c:
+        owner = _register(owner_c, "avail-inst-owner@example.test")
+        _register(rev_c, "avail-inst-rev@example.test")
+        org = owner_c.post("/api/organisations", headers=_csrf(owner_c), json={"name": "Avail Inst Org"}).json()
+        owner_c.post(
+            f"/api/organisations/{org['id']}/members",
+            headers=_csrf(owner_c),
+            json={"email": "avail-inst-rev@example.test", "role": "reviewer"},
+        )
+
+        # Already connected installation should be flagged.
+        with app.state.session_factory() as db:
+            db.add(
+                GitHubInstallation(
+                    org_id=org["id"],
+                    installation_id=2001,
+                    account_login="alice",
+                    status="active",
+                    created_by_user_id=owner["id"],
+                )
+            )
+            db.commit()
+
+        # Reviewer cannot list available installations.
+        assert rev_c.post(
+            f"/api/organisations/{org['id']}/github/available-installations",
+            headers=_csrf(rev_c),
+            json={"code": "c", "state": "s" * 20},
+        ).status_code == 403
+
+        # Callback carries only code and state (no installation_id).
+        s1 = owner_c.post(f"/api/organisations/{org['id']}/github/oauth/start", headers=_csrf(owner_c)).json()["state"]
+        res = owner_c.post(
+            f"/api/organisations/{org['id']}/github/available-installations",
+            headers=_csrf(owner_c),
+            json={"code": "oauth-code-1", "state": s1},
+        )
+        assert res.status_code == 200
+        assert res.json() == [
+            {"id": 2001, "account_login": "alice", "account_type": "User", "already_connected": True},
+            {"id": 2003, "account_login": "admin-org", "account_type": "Organization", "already_connected": False},
+        ]
+
+        # Single-use state cannot be reused.
+        assert owner_c.post(
+            f"/api/organisations/{org['id']}/github/available-installations",
+            headers=_csrf(owner_c),
+            json={"code": "oauth-code-1", "state": s1},
+        ).status_code == 400
+
+        # Admin status is re-checked on connect: if revoked before follow-up OAuth, connect is refused (403).
+        monkeypatch.setattr(
+            main_module,
+            "get_user_org_membership",
+            lambda token, org_login, cfg: {"role": "member", "state": "active"},
+        )
+        s2 = owner_c.post(f"/api/organisations/{org['id']}/github/oauth/start", headers=_csrf(owner_c)).json()["state"]
+        assert owner_c.post(
+            f"/api/organisations/{org['id']}/github/installations",
+            headers=_csrf(owner_c),
+            json={"installation_id": 2003, "code": "oauth-code-2", "state": s2},
+        ).status_code == 403

@@ -106,6 +106,19 @@ export interface AvailableRepository {
   already_connected: boolean;
 }
 
+export interface GitHubAppConfig {
+  app_slug: string | null;
+  install_url: string | null;
+  configured: boolean;
+}
+
+export interface AvailableInstallation {
+  id: number;
+  account_login: string;
+  account_type: string;
+  already_connected: boolean;
+}
+
 export class ApiError extends Error {
   status: number;
   retryAfter: number | null;
@@ -286,6 +299,22 @@ export function reviewFinding(
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ finding_id: findingId, status, note }),
+  });
+}
+
+export function getGitHubConfig(): Promise<GitHubAppConfig> {
+  return apiFetch<GitHubAppConfig>("/api/github/config");
+}
+
+export function listAvailableInstallations(
+  orgId: number,
+  code: string,
+  state: string,
+): Promise<AvailableInstallation[]> {
+  return apiFetch<AvailableInstallation[]>(`/api/organisations/${orgId}/github/available-installations`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ code, state }),
   });
 }
 
