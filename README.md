@@ -90,6 +90,46 @@ GitHub Actions runs the Python, MySQL worker/auth, real-container Docker sandbox
 
 The product is not ready for public hosting or production customer repositories. The API still lacks email verification, MFA, roles, tenant organisations, migrations and production operations controls. The local worker polls the database outbox directly; production should relay events to isolated Redis queues. GitHub integration, AI mapping, fix PRs, notice generation, data-request handling and the public website checker are not implemented yet.
 
+### Environment variables (`.env` is NOT auto-loaded)
+
+Neither the FastAPI API (`app.main`) nor the outbox worker (`app.worker`) loads `.env` automatically (there is no `python-dotenv` dependency). Export variables from `.env` into your shell before starting either process:
+
+PowerShell:
+
+```powershell
+Get-Content .env | ForEach-Object {
+  if ($_ -match '^\s*([^#][^=]+?)=(.*)$') {
+    [Environment]::SetEnvironmentVariable($matches[1].Trim(), $matches[2].Trim(), "Process")
+  }
+}
+uvicorn app.main:app --host 127.0.0.1 --port 8001 --no-proxy-headers
+# In the worker window (after loading .env the same way):
+python -m app.worker
+```
+
+Alternatively, for the API only, Uvicorn supports `--env-file .env`:
+
+```powershell
+uvicorn app.main:app --host 127.0.0.1 --port 8001 --no-proxy-headers --env-file .env
+```
+
+Bash/macOS/Linux:
+
+```bash
+set -a && source .env && set +a
+uvicorn app.main:app --host 127.0.0.1 --port 8001 --no-proxy-headers
+python -m app.worker
+```
+
+### GitHub App permissions
+
+Configure the GitHub App as read-only with these permissions:
+
+- **Repository permissions:** `Contents: read`, `Metadata: read` (no write permissions).
+- **Organisation permissions:** `Members: read` (required so the API can verify the connecting user is an active GitHub organisation `admin` via `GET /user/memberships/orgs/{org}`; read-only members are refused).
+- **Webhook events:** subscribe to `installation` (`created`, `deleted`, `suspend`, `unsuspend`) and `installation_repositories` (`removed`).
+- **User authorization callback URL:** `http://127.0.0.1:5173/github/callback` (set `GITHUB_OAUTH_REDIRECT_URI` to match).
+
 ### Client IP and reverse proxies
 
 Authentication throttling uses the socket peer address by default. If the API is behind a reverse proxy, set `DPDP_TRUSTED_PROXY_IPS` to the proxy's exact address or CIDR (comma-separated). The API reads `X-Forwarded-For` only when the direct socket peer matches one of those configured networks, and walks a forwarded proxy chain from right to left. Configure the trusted proxy to remove any client-supplied `X-Forwarded-For` header and write the verified client address itself (or append the actual address in a standard proxy chain). Never trust forwarded headers from arbitrary clients or expose the API directly while treating forwarded headers as authoritative. Also start Uvicorn with `--no-proxy-headers` so Uvicorn does not rewrite the peer address before the application's `DPDP_TRUSTED_PROXY_IPS` check; configure only the application's proxy trust rule.

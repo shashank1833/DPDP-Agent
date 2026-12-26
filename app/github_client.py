@@ -166,6 +166,41 @@ def exchange_oauth_code(code: str, config: GitHubConfig) -> str:
     return token
 
 
+def get_authenticated_user(user_token: str, config: GitHubConfig) -> dict:
+    """Return the GitHub user profile for the given OAuth user token."""
+    try:
+        with _client() as client:
+            response = client.get(
+                f"{config.api_base}/user",
+                headers=_api_headers(user_token),
+            )
+    except httpx.HTTPError as exc:
+        raise GitHubUnavailableError("GitHub API is unreachable.") from exc
+    _raise_for_github_status(response, "fetching authenticated user")
+    data = response.json()
+    if not isinstance(data, dict):
+        raise GitHubAccessError("GitHub returned an invalid user profile.")
+    return data
+
+
+def get_user_org_membership(user_token: str, org_login: str, config: GitHubConfig) -> dict:
+    """Return the authenticated user's membership in a GitHub organisation (requires Members: read)."""
+    encoded_org = quote(org_login, safe="")
+    try:
+        with _client() as client:
+            response = client.get(
+                f"{config.api_base}/user/memberships/orgs/{encoded_org}",
+                headers=_api_headers(user_token),
+            )
+    except httpx.HTTPError as exc:
+        raise GitHubUnavailableError("GitHub API is unreachable.") from exc
+    _raise_for_github_status(response, "checking organisation membership")
+    data = response.json()
+    if not isinstance(data, dict):
+        raise GitHubAccessError("GitHub returned an invalid organisation membership response.")
+    return data
+
+
 def list_user_installations(user_token: str, config: GitHubConfig) -> list[dict]:
     """Return installations visible to the authenticated GitHub user."""
     results: list[dict] = []

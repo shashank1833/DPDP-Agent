@@ -51,6 +51,8 @@ from .github_client import (
     GitHubUnavailableError,
     create_installation_token,
     exchange_oauth_code,
+    get_authenticated_user,
+    get_user_org_membership,
     list_user_installation_repositories,
     list_user_installations,
     load_github_config,
@@ -114,6 +116,12 @@ class GitHubInstallationConnect(BaseModel):
 class GitHubRepoConnect(BaseModel):
     installation_id: int = Field(gt=0)
     github_repo_id: int = Field(gt=0)
+    code: str = Field(min_length=1, max_length=500)
+    state: str = Field(min_length=16, max_length=256)
+
+
+class GitHubAvailableReposRequest(BaseModel):
+    installation_id: int = Field(gt=0)
     code: str = Field(min_length=1, max_length=500)
     state: str = Field(min_length=16, max_length=256)
 
@@ -1147,6 +1155,30 @@ def create_app(database_url: str | None = None, scan_spool_dir: str | Path | Non
         })
         return {"state": raw_state, "authorize_url": f"{cfg.oauth_authorize_url}?{params}"}
 
+    @application.get("/api/organisations/{org_id}/github/installations")
+    def list_github_installations(
+        org_id: int,
+        user: User = Depends(current_user),
+        db: DbSession = Depends(get_db),
+    ) -> list[dict[str, object]]:
+        require_org_permission(db, user, org_id, "repo:read")
+        rows = db.scalars(
+            select(GitHubInstallation)
+            .where(GitHubInstallation.org_id == org_id)
+            .order_by(GitHubInstallation.id)
+        ).all()
+        return [
+            {
+                "id": row.id,
+                "org_id": row.org_id,
+                "installation_id": row.installation_id,
+                "account_login": row.account_login,
+                "status": row.status,
+                "created_at": row.created_at,
+            }
+            for row in rows
+        ]
+
     @application.post("/api/organisations/{org_id}/github/installations", status_code=201)
     def connect_github_installation(
         org_id: int,
@@ -1178,13 +1210,32 @@ def create_app(database_url: str | None = None, scan_spool_dir: str | Path | Non
         if matched is None:
             raise HTTPException(403, "You do not have access to that GitHub App installation.")
 
+        account = matched.get("account") or {}
+        account_type = account.get("type")
+        account_id = account.get("id")
+        account_login = str(account.get("login") or "unknown")[:200]
+        try:
+            if account_type == "User":
+                gh_user = get_authenticated_user(user_token, cfg)
+                if not isinstance(account_id, int) or gh_user.get("id") != account_id:
+                    raise HTTPException(403, "Only the owner of this personal GitHub account may connect it.")
+            elif account_type == "Organization":
+                membership = get_user_org_membership(user_token, account_login, cfg)
+                if membership.get("state") != "active" or membership.get("role") != "admin":
+                    raise HTTPException(403, "Only an active GitHub organisation admin may connect this installation.")
+            else:
+                raise HTTPException(403, "Unsupported GitHub account type for this installation.")
+        except (GitHubConfigError, GitHubUnavailableError) as exc:
+            raise HTTPException(503, str(exc))
+        except GitHubAccessError as exc:
+            raise HTTPException(403, str(exc))
+
         existing = db.scalar(
             select(GitHubInstallation).where(GitHubInstallation.installation_id == payload.installation_id)
         )
         if existing is not None:
             raise HTTPException(409, "That GitHub App installation is already connected.")
 
-        account_login = str((matched.get("account") or {}).get("login") or "unknown")[:200]
         record = GitHubInstallation(
             org_id=org.id,
             installation_id=payload.installation_id,
@@ -1211,6 +1262,95 @@ def create_app(database_url: str | None = None, scan_spool_dir: str | Path | Non
             "account_login": record.account_login,
             "status": record.status,
         }
+
+    @application.delete("/api/organisations/{org_id}/github/installations/{installation_row_id}", status_code=204)
+    def disconnect_github_installation(
+        org_id: int,
+        installation_row_id: int,
+        user: User = Depends(current_user),
+        _csrf: Session = Depends(require_csrf),
+        db: DbSession = Depends(get_db),
+    ) -> Response:
+        org, _ = require_org_permission(db, user, org_id, "repo:manage")
+        installation = db.scalar(
+            select(GitHubInstallation).where(
+                GitHubInstallation.id == installation_row_id,
+                GitHubInstallation.org_id == org.id,
+            )
+        )
+        if installation is None:
+            raise HTTPException(404, "GitHub installation not found.")
+        repo_ids = list(
+            db.scalars(
+                select(Repository.id).where(Repository.installation_row_id == installation.id)
+            ).all()
+        )
+        _cancel_repo_scans(db, repo_ids, "GitHub App installation was disconnected.")
+        if repo_ids:
+            db.execute(delete(Repository).where(Repository.id.in_(repo_ids)))
+        _record_audit(
+            db,
+            action="github.installation.disconnected",
+            org_id=org.id,
+            actor_user_id=user.id,
+            target_type="github_installation",
+            target_id=installation.id,
+        )
+        db.delete(installation)
+        db.commit()
+        return Response(status_code=204)
+
+    @application.post("/api/organisations/{org_id}/github/available-repositories")
+    def list_available_repositories(
+        org_id: int,
+        payload: GitHubAvailableReposRequest,
+        user: User = Depends(current_user),
+        session: Session = Depends(require_csrf),
+        db: DbSession = Depends(get_db),
+    ) -> list[dict[str, object]]:
+        org, _ = require_org_permission(db, user, org_id, "repo:manage")
+        installation = db.scalar(
+            select(GitHubInstallation).where(
+                GitHubInstallation.org_id == org.id,
+                GitHubInstallation.installation_id == payload.installation_id,
+                GitHubInstallation.status == "active",
+            )
+        )
+        if installation is None:
+            raise HTTPException(404, "GitHub installation not found for this organisation.")
+
+        _consume_oauth_state(
+            db,
+            raw_state=payload.state,
+            org_id=org.id,
+            user_id=user.id,
+            session_token_hash=session.token_hash,
+        )
+        cfg = load_github_config()
+        try:
+            user_token = exchange_oauth_code(payload.code, cfg)
+            accessible = list_user_installation_repositories(user_token, payload.installation_id, cfg)
+        except (GitHubConfigError, GitHubUnavailableError) as exc:
+            raise HTTPException(503, str(exc))
+        except GitHubAccessError as exc:
+            raise HTTPException(403, str(exc))
+
+        connected_ids = set(
+            db.scalars(
+                select(Repository.github_repo_id).where(Repository.org_id == org.id)
+            ).all()
+        )
+        return [
+            {
+                "id": repo["id"],
+                "full_name": str(repo.get("full_name") or "")[:300],
+                "default_branch": str(repo.get("default_branch") or "main")[:200],
+                "private": bool(repo.get("private", False)),
+                "already_connected": repo["id"] in connected_ids,
+            }
+            for repo in accessible
+            if isinstance(repo.get("id"), int)
+        ]
 
     @application.get("/api/organisations/{org_id}/repositories")
     def list_repositories(
@@ -1428,6 +1568,15 @@ def create_app(database_url: str | None = None, scan_spool_dir: str | Path | Non
                         else "GitHub App installation was suspended."
                     )
                     _cancel_repo_scans(db, repo_ids, reason)
+                elif inst is not None and action == "unsuspend" and inst.status == "suspended":
+                    inst.status = "active"
+                    _record_audit(
+                        db,
+                        action="github.installation.unsuspended",
+                        org_id=inst.org_id,
+                        target_type="github_installation",
+                        target_id=inst.id,
+                    )
             elif x_github_event == "installation_repositories" and action == "removed" and isinstance(inst_id, int):
                 inst = db.scalar(
                     select(GitHubInstallation).where(GitHubInstallation.installation_id == inst_id)

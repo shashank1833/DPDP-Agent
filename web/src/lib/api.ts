@@ -80,6 +80,32 @@ export interface ScanDetail extends ScanSummary {
   notice: string;
 }
 
+export interface GitHubInstallation {
+  id: number;
+  org_id: number;
+  installation_id: number;
+  account_login: string;
+  status: string;
+  created_at: string;
+}
+
+export interface ConnectedRepository {
+  id: number;
+  org_id: number;
+  github_repo_id: number;
+  full_name: string;
+  default_branch: string;
+  created_at: string;
+}
+
+export interface AvailableRepository {
+  id: number;
+  full_name: string;
+  default_branch: string;
+  private: boolean;
+  already_connected: boolean;
+}
+
 export class ApiError extends Error {
   status: number;
   retryAfter: number | null;
@@ -260,6 +286,80 @@ export function reviewFinding(
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ finding_id: findingId, status, note }),
+  });
+}
+
+export function startGitHubOAuth(orgId: number): Promise<{ state: string; authorize_url: string }> {
+  return apiFetch<{ state: string; authorize_url: string }>(`/api/organisations/${orgId}/github/oauth/start`, {
+    method: "POST",
+  });
+}
+
+export function listGitHubInstallations(orgId: number): Promise<GitHubInstallation[]> {
+  return apiFetch<GitHubInstallation[]>(`/api/organisations/${orgId}/github/installations`);
+}
+
+export function connectGitHubInstallation(
+  orgId: number,
+  installationId: number,
+  code: string,
+  state: string,
+): Promise<GitHubInstallation> {
+  return apiFetch<GitHubInstallation>(`/api/organisations/${orgId}/github/installations`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ installation_id: installationId, code, state }),
+  });
+}
+
+export function disconnectGitHubInstallation(orgId: number, installationRowId: number): Promise<void> {
+  return apiFetch<void>(`/api/organisations/${orgId}/github/installations/${installationRowId}`, {
+    method: "DELETE",
+  });
+}
+
+export function listAvailableRepositories(
+  orgId: number,
+  installationId: number,
+  code: string,
+  state: string,
+): Promise<AvailableRepository[]> {
+  return apiFetch<AvailableRepository[]>(`/api/organisations/${orgId}/github/available-repositories`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ installation_id: installationId, code, state }),
+  });
+}
+
+export function listRepositories(orgId: number): Promise<ConnectedRepository[]> {
+  return apiFetch<ConnectedRepository[]>(`/api/organisations/${orgId}/repositories`);
+}
+
+export function connectRepository(
+  orgId: number,
+  installationId: number,
+  githubRepoId: number,
+  code: string,
+  state: string,
+): Promise<ConnectedRepository> {
+  return apiFetch<ConnectedRepository>(`/api/organisations/${orgId}/repositories`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      installation_id: installationId,
+      github_repo_id: githubRepoId,
+      code,
+      state,
+    }),
+  });
+}
+
+export function startRepositoryScan(repoId: number, branch?: string): Promise<ScanDetail> {
+  const payload = branch && branch.trim() ? { branch: branch.trim() } : {};
+  return apiFetch<ScanDetail>(`/api/repositories/${repoId}/scans`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
   });
 }
 

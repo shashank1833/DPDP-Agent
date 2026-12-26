@@ -85,7 +85,12 @@ def test_oauth_state_is_single_use_expiring_and_bound_to_session_and_org(gh_env,
     monkeypatch.setattr(
         main_module,
         "list_user_installations",
-        lambda token, cfg: [{"id": 777, "account": {"login": "acme"}}],
+        lambda token, cfg: [{"id": 777, "account": {"id": 42, "login": "acme", "type": "Organization"}}],
+    )
+    monkeypatch.setattr(
+        main_module,
+        "get_user_org_membership",
+        lambda token, org_login, cfg: {"role": "admin", "state": "active"},
     )
 
     with TestClient(app, base_url="https://testserver") as c1, TestClient(
@@ -152,7 +157,12 @@ def test_installation_and_repo_access_verified_with_user_token_and_server_sha(gh
     monkeypatch.setattr(
         main_module,
         "list_user_installations",
-        lambda token, cfg: [{"id": 500, "account": {"login": "acme"}}],
+        lambda token, cfg: [{"id": 500, "account": {"id": 42, "login": "acme", "type": "Organization"}}],
+    )
+    monkeypatch.setattr(
+        main_module,
+        "get_user_org_membership",
+        lambda token, org_login, cfg: {"role": "admin", "state": "active"},
     )
     # User can access repo 101, NOT repo 202 even though both are in installation 500.
     monkeypatch.setattr(
@@ -396,3 +406,366 @@ def test_worker_github_outage_keeps_queued_and_access_error_fails_permanently(gh
         assert db.get(Outbox, event_id).status == "dead"
         assert db.get(Outbox, event_id).attempts == 1
         assert "10 MB" in db.get(Scan, scan_id).error
+
+
+def test_only_github_admin_may_connect_personal_or_org_installation(gh_env, monkeypatch):
+    app, _ = gh_env
+    monkeypatch.setattr(main_module, "exchange_oauth_code", lambda code, cfg: "ghu_user_token")
+
+    with TestClient(app, base_url="https://testserver") as c:
+        _register(c, "gh-admin-check@example.test")
+        org = c.post("/api/organisations", headers=_csrf(c), json={"name": "Admin Check Org"}).json()
+
+        # 1. Personal account where user ID does NOT match account ID -> 403.
+        monkeypatch.setattr(main_module, "get_authenticated_user", lambda token, cfg: {"id": 111, "login": "alice"})
+        monkeypatch.setattr(
+            main_module,
+            "list_user_installations",
+            lambda token, cfg: [{"id": 1001, "account": {"id": 222, "login": "bob", "type": "User"}}],
+        )
+        s1 = c.post(f"/api/organisations/{org['id']}/github/oauth/start", headers=_csrf(c)).json()["state"]
+        assert c.post(
+            f"/api/organisations/{org['id']}/github/installations",
+            headers=_csrf(c),
+            json={"installation_id": 1001, "code": "c", "state": s1},
+        ).status_code == 403
+
+        # 2. Personal account where user ID matches account ID -> 201.
+        monkeypatch.setattr(main_module, "get_authenticated_user", lambda token, cfg: {"id": 222, "login": "bob"})
+        s2 = c.post(f"/api/organisations/{org['id']}/github/oauth/start", headers=_csrf(c)).json()["state"]
+        assert c.post(
+            f"/api/organisations/{org['id']}/github/installations",
+            headers=_csrf(c),
+            json={"installation_id": 1001, "code": "c", "state": s2},
+        ).status_code == 201
+
+        # 3. Organisation where user is a read-only 'member' -> 403.
+        monkeypatch.setattr(
+            main_module,
+            "list_user_installations",
+            lambda token, cfg: [{"id": 1002, "account": {"id": 333, "login": "acme-org", "type": "Organization"}}],
+        )
+        monkeypatch.setattr(
+            main_module,
+            "get_user_org_membership",
+            lambda token, org_login, cfg: {"role": "member", "state": "active"},
+        )
+        s3 = c.post(f"/api/organisations/{org['id']}/github/oauth/start", headers=_csrf(c)).json()["state"]
+        assert c.post(
+            f"/api/organisations/{org['id']}/github/installations",
+            headers=_csrf(c),
+            json={"installation_id": 1002, "code": "c", "state": s3},
+        ).status_code == 403
+
+        # 4. Organisation where membership is pending -> 403.
+        monkeypatch.setattr(
+            main_module,
+            "get_user_org_membership",
+            lambda token, org_login, cfg: {"role": "admin", "state": "pending"},
+        )
+        s4 = c.post(f"/api/organisations/{org['id']}/github/oauth/start", headers=_csrf(c)).json()["state"]
+        assert c.post(
+            f"/api/organisations/{org['id']}/github/installations",
+            headers=_csrf(c),
+            json={"installation_id": 1002, "code": "c", "state": s4},
+        ).status_code == 403
+
+        # 5. Organisation where user is an active 'admin' -> 201.
+        monkeypatch.setattr(
+            main_module,
+            "get_user_org_membership",
+            lambda token, org_login, cfg: {"role": "admin", "state": "active"},
+        )
+        s5 = c.post(f"/api/organisations/{org['id']}/github/oauth/start", headers=_csrf(c)).json()["state"]
+        assert c.post(
+            f"/api/organisations/{org['id']}/github/installations",
+            headers=_csrf(c),
+            json={"installation_id": 1002, "code": "c", "state": s5},
+        ).status_code == 201
+
+        # 6. Unknown account type -> 403.
+        monkeypatch.setattr(
+            main_module,
+            "list_user_installations",
+            lambda token, cfg: [{"id": 1003, "account": {"id": 444, "login": "mystery", "type": "Bot"}}],
+        )
+        s6 = c.post(f"/api/organisations/{org['id']}/github/oauth/start", headers=_csrf(c)).json()["state"]
+        assert c.post(
+            f"/api/organisations/{org['id']}/github/installations",
+            headers=_csrf(c),
+            json={"installation_id": 1003, "code": "c", "state": s6},
+        ).status_code == 403
+
+
+def test_owner_can_disconnect_installation_and_cancel_queued_scans(gh_env):
+    app, _ = gh_env
+    with TestClient(app, base_url="https://testserver") as owner_c, TestClient(
+        app, base_url="https://testserver"
+    ) as rev_c, TestClient(app, base_url="https://testserver") as other_c:
+        owner = _register(owner_c, "disc-owner@example.test")
+        _register(rev_c, "disc-rev@example.test")
+        _register(other_c, "disc-other@example.test")
+        org = owner_c.post("/api/organisations", headers=_csrf(owner_c), json={"name": "Disc Org"}).json()
+        owner_c.post(
+            f"/api/organisations/{org['id']}/members",
+            headers=_csrf(owner_c),
+            json={"email": "disc-rev@example.test", "role": "reviewer"},
+        )
+
+        with app.state.session_factory() as db:
+            inst = GitHubInstallation(
+                org_id=org["id"],
+                installation_id=4242,
+                account_login="acme",
+                status="active",
+                created_by_user_id=owner["id"],
+            )
+            db.add(inst)
+            db.flush()
+            repo = Repository(
+                org_id=org["id"],
+                installation_row_id=inst.id,
+                github_repo_id=7771,
+                full_name="acme/app",
+                default_branch="main",
+            )
+            db.add(repo)
+            db.flush()
+            scan = Scan(
+                user_id=owner["id"],
+                org_id=org["id"],
+                repository_id=repo.id,
+                commit_sha=FAKE_SHA,
+                filename="acme/app.zip",
+                status="queued",
+                findings=[],
+            )
+            db.add(scan)
+            db.flush()
+            ev = Outbox(
+                event_type="repo_scan.requested",
+                scan_id=scan.id,
+                user_id=owner["id"],
+                org_id=org["id"],
+                upload_id="c" * 32,
+                payload={"scan_id": scan.id},
+            )
+            db.add(ev)
+            db.commit()
+            inst_row_id, repo_id, scan_id, ev_id = inst.id, repo.id, scan.id, ev.id
+
+        # List installations works for owner and reviewer, 404 for non-member.
+        listed = owner_c.get(f"/api/organisations/{org['id']}/github/installations")
+        assert listed.status_code == 200
+        assert [i["id"] for i in listed.json()] == [inst_row_id]
+        assert rev_c.get(f"/api/organisations/{org['id']}/github/installations").status_code == 200
+        assert other_c.get(f"/api/organisations/{org['id']}/github/installations").status_code == 404
+
+        # Reviewer cannot disconnect (403); non-member gets 404.
+        assert rev_c.delete(
+            f"/api/organisations/{org['id']}/github/installations/{inst_row_id}",
+            headers=_csrf(rev_c),
+        ).status_code == 403
+        assert other_c.delete(
+            f"/api/organisations/{org['id']}/github/installations/{inst_row_id}",
+            headers=_csrf(other_c),
+        ).status_code == 404
+
+        # Owner disconnects -> 204, cancels queued scan, deletes repo & installation, preserves scan history, logs audit.
+        res = owner_c.delete(
+            f"/api/organisations/{org['id']}/github/installations/{inst_row_id}",
+            headers=_csrf(owner_c),
+        )
+        assert res.status_code == 204
+        assert owner_c.get(f"/api/organisations/{org['id']}/github/installations").json() == []
+        with app.state.session_factory() as db:
+            assert db.get(GitHubInstallation, inst_row_id) is None
+            assert db.get(Repository, repo_id) is None
+            scan_row = db.get(Scan, scan_id)
+            assert scan_row is not None
+            assert scan_row.status == "failed"
+            assert "disconnected" in (scan_row.error or "").lower()
+            assert db.get(Outbox, ev_id).status == "cancelled"
+            audit_actions = [a.action for a in db.scalars(select(AuditLog).where(AuditLog.org_id == org["id"])).all()]
+            assert "github.installation.disconnected" in audit_actions
+
+
+def test_webhook_handles_unsuspend_without_resurrecting_deleted(gh_env):
+    app, _ = gh_env
+    with TestClient(app, base_url="https://testserver") as c:
+        u = _register(c, "unsuspend@example.test")
+        with app.state.session_factory() as db:
+            inst = GitHubInstallation(
+                org_id=u["personal_org_id"],
+                installation_id=9001,
+                account_login="acme",
+                status="active",
+            )
+            db.add(inst)
+            db.commit()
+            inst_row_id = inst.id
+
+        # Suspend installation.
+        suspend_body = json.dumps({"action": "suspend", "installation": {"id": 9001}}).encode("utf-8")
+        assert c.post(
+            "/api/webhooks/github",
+            content=suspend_body,
+            headers={
+                "X-GitHub-Event": "installation",
+                "X-GitHub-Delivery": "del-susp-1",
+                "X-Hub-Signature-256": _sign(suspend_body),
+            },
+        ).status_code == 200
+        with app.state.session_factory() as db:
+            assert db.get(GitHubInstallation, inst_row_id).status == "suspended"
+
+        # Unsuspend restores suspended installation to active.
+        unsuspend_body = json.dumps({"action": "unsuspend", "installation": {"id": 9001}}).encode("utf-8")
+        assert c.post(
+            "/api/webhooks/github",
+            content=unsuspend_body,
+            headers={
+                "X-GitHub-Event": "installation",
+                "X-GitHub-Delivery": "del-unsusp-1",
+                "X-Hub-Signature-256": _sign(unsuspend_body),
+            },
+        ).status_code == 200
+        with app.state.session_factory() as db:
+            assert db.get(GitHubInstallation, inst_row_id).status == "active"
+
+        # Delete installation, then ensure unsuspend does NOT resurrect it.
+        del_body = json.dumps({"action": "deleted", "installation": {"id": 9001}}).encode("utf-8")
+        assert c.post(
+            "/api/webhooks/github",
+            content=del_body,
+            headers={
+                "X-GitHub-Event": "installation",
+                "X-GitHub-Delivery": "del-del-1",
+                "X-Hub-Signature-256": _sign(del_body),
+            },
+        ).status_code == 200
+        unsuspend_body2 = json.dumps({"action": "unsuspend", "installation": {"id": 9001}}).encode("utf-8")
+        assert c.post(
+            "/api/webhooks/github",
+            content=unsuspend_body2,
+            headers={
+                "X-GitHub-Event": "installation",
+                "X-GitHub-Delivery": "del-unsusp-2",
+                "X-Hub-Signature-256": _sign(unsuspend_body2),
+            },
+        ).status_code == 200
+        with app.state.session_factory() as db:
+            assert db.get(GitHubInstallation, inst_row_id).status == "deleted"
+
+
+def test_list_available_repositories_endpoint(gh_env, monkeypatch):
+    app, _ = gh_env
+    monkeypatch.setattr(main_module, "exchange_oauth_code", lambda code, cfg: "ghu_ephemeral_list_tok")
+    monkeypatch.setattr(
+        main_module,
+        "list_user_installation_repositories",
+        lambda token, inst_id, cfg: [
+            {"id": 1001, "full_name": "acme/already", "default_branch": "main", "private": True},
+            {"id": 1002, "full_name": "acme/new-repo", "default_branch": "develop", "private": False},
+        ],
+    )
+
+    with TestClient(app, base_url="https://testserver") as owner_c, TestClient(
+        app, base_url="https://testserver"
+    ) as rev_c:
+        owner = _register(owner_c, "avail-owner@example.test")
+        _register(rev_c, "avail-rev@example.test")
+        org = owner_c.post("/api/organisations", headers=_csrf(owner_c), json={"name": "Avail Org"}).json()
+        owner_c.post(
+            f"/api/organisations/{org['id']}/members",
+            headers=_csrf(owner_c),
+            json={"email": "avail-rev@example.test", "role": "reviewer"},
+        )
+        with app.state.session_factory() as db:
+            inst = GitHubInstallation(
+                org_id=org["id"],
+                installation_id=600,
+                account_login="acme",
+                status="active",
+                created_by_user_id=owner["id"],
+            )
+            db.add(inst)
+            db.flush()
+            db.add(
+                Repository(
+                    org_id=org["id"],
+                    installation_row_id=inst.id,
+                    github_repo_id=1001,
+                    full_name="acme/already",
+                    default_branch="main",
+                )
+            )
+            db.commit()
+
+        # Reviewer forbidden.
+        assert rev_c.post(
+            f"/api/organisations/{org['id']}/github/available-repositories",
+            headers=_csrf(rev_c),
+            json={"installation_id": 600, "code": "c", "state": "s" * 20},
+        ).status_code == 403
+
+        state = owner_c.post(f"/api/organisations/{org['id']}/github/oauth/start", headers=_csrf(owner_c)).json()["state"]
+        res = owner_c.post(
+            f"/api/organisations/{org['id']}/github/available-repositories",
+            headers=_csrf(owner_c),
+            json={"installation_id": 600, "code": "oauth-code", "state": state},
+        )
+        assert res.status_code == 200
+        assert res.json() == [
+            {"id": 1001, "full_name": "acme/already", "default_branch": "main", "private": True, "already_connected": True},
+            {"id": 1002, "full_name": "acme/new-repo", "default_branch": "develop", "private": False, "already_connected": False},
+        ]
+
+        # Reusing single-use state fails.
+        assert owner_c.post(
+            f"/api/organisations/{org['id']}/github/available-repositories",
+            headers=_csrf(owner_c),
+            json={"installation_id": 600, "code": "oauth-code", "state": state},
+        ).status_code == 400
+
+        # OAuth token never persisted in audit_log.
+        with app.state.session_factory() as db:
+            blob = json.dumps([r.details for r in db.scalars(select(AuditLog)).all()])
+        assert "ghu_ephemeral_list_tok" not in blob
+
+
+def test_github_installation_and_repo_ids_use_biginteger(gh_env):
+    from sqlalchemy import BigInteger
+
+    assert isinstance(GitHubInstallation.__table__.c.installation_id.type, BigInteger)
+    assert isinstance(Repository.__table__.c.github_repo_id.type, BigInteger)
+
+    app, _ = gh_env
+    big_inst_id = 5_000_000_001
+    big_repo_id = 9_000_000_002
+    with TestClient(app, base_url="https://testserver") as c:
+        u = _register(c, "bigint@example.test")
+        with app.state.session_factory() as db:
+            inst = GitHubInstallation(
+                org_id=u["personal_org_id"],
+                installation_id=big_inst_id,
+                account_login="acme",
+                status="active",
+                created_by_user_id=u["id"],
+            )
+            db.add(inst)
+            db.flush()
+            repo = Repository(
+                org_id=u["personal_org_id"],
+                installation_row_id=inst.id,
+                github_repo_id=big_repo_id,
+                full_name="acme/huge-id-repo",
+                default_branch="main",
+            )
+            db.add(repo)
+            db.commit()
+
+        insts = c.get(f"/api/organisations/{u['personal_org_id']}/github/installations").json()
+        assert insts[0]["installation_id"] == big_inst_id
+        repos = c.get(f"/api/organisations/{u['personal_org_id']}/repositories").json()
+        assert repos[0]["github_repo_id"] == big_repo_id

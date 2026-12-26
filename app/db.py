@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from sqlalchemy import (
+    BigInteger,
     DateTime,
     ForeignKey,
     Index,
@@ -170,7 +171,7 @@ class GitHubInstallation(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     org_id: Mapped[int] = mapped_column(ForeignKey("organisations.id", ondelete="CASCADE"), index=True)
-    installation_id: Mapped[int] = mapped_column(Integer, unique=True, index=True)
+    installation_id: Mapped[int] = mapped_column(BigInteger, unique=True, index=True)
     account_login: Mapped[str] = mapped_column(String(200))
     status: Mapped[str] = mapped_column(String(32), default="active", index=True)
     created_by_user_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -186,7 +187,7 @@ class Repository(Base):
     installation_row_id: Mapped[int] = mapped_column(
         ForeignKey("github_installations.id", ondelete="CASCADE"), index=True
     )
-    github_repo_id: Mapped[int] = mapped_column(Integer, index=True)
+    github_repo_id: Mapped[int] = mapped_column(BigInteger, index=True)
     full_name: Mapped[str] = mapped_column(String(300))
     default_branch: Mapped[str] = mapped_column(String(200), default="main")
     created_at: Mapped[datetime] = mapped_column(utc_datetime_type(), default=lambda: datetime.now(timezone.utc))
