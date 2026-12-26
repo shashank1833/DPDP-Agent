@@ -88,7 +88,7 @@ GitHub Actions runs the Python, MySQL worker/auth, real-container Docker sandbox
 
 ## Safety boundary
 
-The product is not ready for public hosting or production customer repositories. The API still lacks email verification, MFA, roles, tenant organisations, migrations and production operations controls. The local worker polls the database outbox directly; production should relay events to isolated Redis queues. GitHub integration, AI mapping, fix PRs, notice generation, data-request handling and the public website checker are not implemented yet.
+The product is not ready for public hosting or production customer repositories. The API still lacks email verification, MFA, and production operations controls. The local worker polls the database outbox directly; production should relay events to isolated Redis queues. AI mapping, fix PRs, notice generation, data-request handling and the public website checker are not implemented yet.
 
 ### Environment variables (`.env` is NOT auto-loaded)
 

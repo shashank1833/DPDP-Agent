@@ -868,3 +868,84 @@ def test_available_installations_lists_only_admin_installations_and_rechecks_on_
             headers=_csrf(owner_c),
             json={"installation_id": 2003, "code": "oauth-code-2", "state": s2},
         ).status_code == 403
+
+
+def test_webhook_records_audit_events_once_per_delivery(gh_env):
+    app, _ = gh_env
+    with TestClient(app, base_url="https://testserver") as c:
+        u = _register(c, "wh-audit@example.test")
+        org_id = u["personal_org_id"]
+        with app.state.session_factory() as db:
+            inst = GitHubInstallation(
+                org_id=org_id,
+                installation_id=7070,
+                account_login="acme",
+                status="active",
+            )
+            db.add(inst)
+            db.flush()
+            repo = Repository(
+                org_id=org_id,
+                installation_row_id=inst.id,
+                github_repo_id=8080,
+                full_name="acme/audited",
+                default_branch="main",
+            )
+            db.add(repo)
+            db.commit()
+            inst_row_id, repo_id = inst.id, repo.id
+
+        def send(event_name: str, delivery_id: str, payload: dict) -> dict:
+            raw = json.dumps(payload).encode("utf-8")
+            res = c.post(
+                "/api/webhooks/github",
+                content=raw,
+                headers={
+                    "X-GitHub-Event": event_name,
+                    "X-GitHub-Delivery": delivery_id,
+                    "X-Hub-Signature-256": _sign(raw),
+                },
+            )
+            assert res.status_code == 200
+            return res.json()
+
+        # Repository removed -> recorded once, duplicate delivery ignored.
+        rm_payload = {
+            "action": "removed",
+            "installation": {"id": 7070},
+            "repositories_removed": [{"id": 8080}],
+        }
+        assert send("installation_repositories", "del-audit-rm", rm_payload) == {"status": "accepted"}
+        assert send("installation_repositories", "del-audit-rm", rm_payload) == {"status": "duplicate"}
+
+        # Suspend -> recorded once, duplicate delivery ignored.
+        susp_payload = {"action": "suspend", "installation": {"id": 7070}}
+        assert send("installation", "del-audit-susp", susp_payload) == {"status": "accepted"}
+        assert send("installation", "del-audit-susp", susp_payload) == {"status": "duplicate"}
+
+        # Deleted -> recorded once, duplicate delivery ignored.
+        del_payload = {"action": "deleted", "installation": {"id": 7070}}
+        assert send("installation", "del-audit-del", del_payload) == {"status": "accepted"}
+        assert send("installation", "del-audit-del", del_payload) == {"status": "duplicate"}
+
+        with app.state.session_factory() as db:
+            rows = db.scalars(
+                select(AuditLog)
+                .where(
+                    AuditLog.org_id == org_id,
+                    AuditLog.action.in_(
+                        (
+                            "github.repository.removed",
+                            "github.installation.suspended",
+                            "github.installation.deleted",
+                        )
+                    ),
+                )
+                .order_by(AuditLog.id)
+            ).all()
+
+        assert [(r.action, r.target_type, r.target_id) for r in rows] == [
+            ("github.repository.removed", "repository", repo_id),
+            ("github.installation.suspended", "github_installation", inst_row_id),
+            ("github.installation.deleted", "github_installation", inst_row_id),
+        ]

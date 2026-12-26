@@ -1665,6 +1665,13 @@ def create_app(database_url: str | None = None, scan_spool_dir: str | Path | Non
                         else "GitHub App installation was suspended."
                     )
                     _cancel_repo_scans(db, repo_ids, reason)
+                    _record_audit(
+                        db,
+                        action="github.installation.deleted" if action == "deleted" else "github.installation.suspended",
+                        org_id=inst.org_id,
+                        target_type="github_installation",
+                        target_id=inst.id,
+                    )
                 elif inst is not None and action == "unsuspend" and inst.status == "suspended":
                     inst.status = "active"
                     _record_audit(
@@ -1692,6 +1699,14 @@ def create_app(database_url: str | None = None, scan_spool_dir: str | Path | Non
                     )
                     _cancel_repo_scans(db, repo_ids, "Repository access was removed from the GitHub App installation.")
                     if repo_ids:
+                        for repo_id in repo_ids:
+                            _record_audit(
+                                db,
+                                action="github.repository.removed",
+                                org_id=inst.org_id,
+                                target_type="repository",
+                                target_id=repo_id,
+                            )
                         db.execute(delete(Repository).where(Repository.id.in_(repo_ids)))
             db.commit()
         except IntegrityError:
